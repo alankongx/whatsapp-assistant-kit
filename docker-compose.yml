@@ -1,0 +1,52 @@
+# WhatsApp 助手 · 本机部署
+# 两个容器：waha（WhatsApp HTTP API）+ panel（本机控制面板与自动回复逻辑）。
+# 所有可调项都在 .env 里（由 setup.sh / setup.ps1 生成），这个文件一般不用改。
+services:
+  waha:
+    # 镜像标签按芯片架构由 setup 脚本写入 .env：
+    #   Apple Silicon / ARM64  -> devlikeapro/waha:arm-2026.8.1
+    #   Intel / AMD64 (含 Windows) -> devlikeapro/waha:latest-2026.8.1
+    image: ${WAHA_IMAGE:-devlikeapro/waha:latest-2026.8.1}
+    restart: unless-stopped
+    environment:
+      # 只把 WAHA 需要的变量交给它；面板的加密密钥不进入这个容器。
+      WAHA_API_KEY: ${WAHA_API_KEY}
+      WAHA_DASHBOARD_ENABLED: ${WAHA_DASHBOARD_ENABLED:-true}
+      WAHA_DASHBOARD_USERNAME: ${WAHA_DASHBOARD_USERNAME:-admin}
+      WAHA_DASHBOARD_PASSWORD: ${WAHA_DASHBOARD_PASSWORD}
+      WHATSAPP_SWAGGER_ENABLED: ${WHATSAPP_SWAGGER_ENABLED:-true}
+      WHATSAPP_SWAGGER_USERNAME: ${WHATSAPP_SWAGGER_USERNAME:-admin}
+      WHATSAPP_SWAGGER_PASSWORD: ${WHATSAPP_SWAGGER_PASSWORD}
+      WAHA_LOCAL_STORE_BASE_DIR: /app/.sessions
+      WAHA_PRINT_QR: "false"
+      WHATSAPP_RESTART_ALL_SESSIONS: ${WHATSAPP_RESTART_ALL_SESSIONS:-false}
+      # 收到消息后回调给面板（容器内网，不经过宿主机端口）
+      WHATSAPP_HOOK_URL: http://panel:3001/webhooks/waha
+      WHATSAPP_HOOK_EVENTS: message
+      WHATSAPP_HOOK_HMAC_KEY: ${WAHA_WEBHOOK_HMAC_KEY}
+    ports:
+      # 只绑定本机回环地址，局域网与公网都访问不到
+      - "127.0.0.1:${WAHA_PORT:-3000}:3000"
+    volumes:
+      # WhatsApp 登录态持久化：重启容器不用重新扫码
+      - ./sessions:/app/.sessions
+
+  panel:
+    image: node:22-alpine
+    restart: unless-stopped
+    working_dir: /app
+    command: ["node", "--no-warnings=ExperimentalWarning", "server.mjs"]
+    environment:
+      WAHA_API_KEY: ${WAHA_API_KEY}
+      PANEL_ENCRYPTION_KEY: ${PANEL_ENCRYPTION_KEY}
+      WAHA_WEBHOOK_HMAC_KEY: ${WAHA_WEBHOOK_HMAC_KEY}
+      WAHA_BASE_URL: http://waha:3000
+      DATABASE_PATH: /data/waha-panel.sqlite
+    volumes:
+      - ./panel:/app:ro
+      # 面板的 SQLite（设置、人设、知识库、去重记录）持久化在这里
+      - ./data:/data
+    depends_on:
+      - waha
+    ports:
+      - "127.0.0.1:${PANEL_PORT:-3001}:3001"

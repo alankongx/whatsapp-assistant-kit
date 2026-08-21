@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>WhatsApp 助手 · 本机面板</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <main class="shell">
+      <header class="masthead">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">W</span>
+          <div>
+            <h1>WhatsApp 助手</h1>
+            <p class="eyebrow">仅本机访问 · 127.0.0.1</p>
+          </div>
+        </div>
+        <div class="header-controls">
+          <section class="status-line" id="status-line"><span class="pulse"></span><span>正在检查 WAHA…</span></section>
+          <button class="icon-button" id="refresh" aria-label="刷新状态" title="刷新状态">↻</button>
+        </div>
+      </header>
+
+      <section class="grid">
+        <article class="card signal-card">
+          <p class="label">WAHA 服务</p>
+          <strong id="service-state">CHECKING</strong>
+          <p id="service-detail">本机后台 API</p>
+        </article>
+        <article class="card signal-card">
+          <p class="label">WhatsApp 连接</p>
+          <strong id="connection-state">NOT CONNECTED</strong>
+          <p id="connection-detail">尚未创建 default 会话</p>
+        </article>
+
+        <article class="card session-card">
+          <div class="card-head">
+            <div><p class="label">会话</p><h2>default</h2></div>
+            <span class="badge" id="session-state">ABSENT</span>
+          </div>
+          <p id="session-copy">先创建停止态会话；此操作不会连接 WhatsApp。</p>
+          <ol class="steps">
+            <li>点「创建 default」建立一个停止态会话</li>
+            <li>点「启动会话」，右侧会出现二维码</li>
+            <li>用手机 WhatsApp → 关联设备 → 扫码</li>
+          </ol>
+          <div class="actions">
+            <button id="create" class="button secondary" type="button">创建 default</button>
+            <button id="start" class="button primary" type="button" disabled>启动会话</button>
+          </div>
+        </article>
+
+        <article class="card qr-card">
+          <div class="card-head">
+            <div><p class="label">扫码连接</p><h2>二维码</h2></div>
+            <button id="qr-refresh" class="text-button" type="button" disabled>刷新二维码</button>
+          </div>
+          <div class="qr-row">
+            <div class="qr-frame" id="qr-frame"><span>等待会话启动</span></div>
+            <p id="qr-copy">会话进入 SCAN_QR_CODE 后，二维码只通过本机面板呈现。二维码约 30 秒刷新一次，过期就点「刷新二维码」。</p>
+          </div>
+          <div class="pairing-fallback">
+            <p class="label">备用方式 · 电话配对码</p>
+            <p id="pair-copy">会话等待连接时，可用电话号码获取一次性配对码。</p>
+            <div class="pairing-row">
+              <input id="pair-phone" type="tel" inputmode="numeric" autocomplete="off" spellcheck="false" placeholder="国际号码，仅数字，如 8613800000000" />
+              <button id="pair-request" class="button secondary" type="button" disabled>获取配对码</button>
+            </div>
+            <div class="pair-code" id="pair-code" hidden><span>在 WhatsApp「关联设备 → 改用电话号码关联」中输入：</span><strong id="pair-code-value"></strong></div>
+          </div>
+        </article>
+      </section>
+
+      <section class="memory-panel" aria-labelledby="memory-title">
+        <div class="memory-title">
+          <div><p class="label">自动回复</p><h2 id="memory-title">回复设置</h2></div>
+          <span class="db-state" id="db-state">数据库检查中</span>
+        </div>
+        <p class="memory-intro">所有设置只保存在这台电脑的 Docker 持久化目录（SQLite）。自动回复只处理经签名验证的他人私聊文字，忽略自己、群聊、状态、媒体和重复消息；总开关默认关闭。</p>
+
+        <form id="settings-form">
+          <label class="global-toggle" for="global-auto-reply">
+            <input id="global-auto-reply" type="checkbox" />
+            <span><strong>全局总开关 · 全天回复</strong><small>勾选后立即生效并保存；开启时忽略下方排班，关闭后恢复排班规则。</small></span>
+          </label>
+
+          <div class="toggle-row">
+            <label for="auto-reply" class="switch"><input id="auto-reply" type="checkbox" role="switch" /><span class="track"></span><span class="switch-text">按排班自动回复</span></label>
+            <span id="auto-reply-state" class="switch-state">关闭</span>
+          </div>
+
+          <fieldset><legend>每周可用时段（Asia/Shanghai）</legend><div class="schedule" id="schedule"></div></fieldset>
+
+          <div class="field-grid">
+            <label class="field">默认文案（未配置 AI 时使用）<textarea id="default-reply" rows="4" placeholder="例如：嗨，收到啦，我确认后尽快回复你。"></textarea></label>
+            <label class="field">人设（按需替换方括号）<textarea id="persona" rows="4" placeholder="[姓名] 在 [地区] 从事 [业务]，提供 [产品/服务]。"></textarea></label>
+          </div>
+          <label class="field wide">系统提示词<textarea id="system-prompt" rows="5" placeholder="补充回复边界，例如：不确定的价格、库存和交期请先确认，不要猜测。"></textarea></label>
+          <label class="field wide">业务 FAQ / 知识库（仅脱敏参考）<textarea id="knowledge-base" rows="7" placeholder="仅粘贴已脱敏的产品、服务与 FAQ。不要填写姓名、电话、邮箱、地址、订单、报价单或其他可识别信息。"></textarea></label>
+
+          <section class="sub-section ai-service" aria-labelledby="ai-service-title">
+            <div class="sub-head"><div><p class="label">AI 服务</p><h3 id="ai-service-title">自行填写模型连接</h3></div></div>
+            <p class="service-note">填写兼容 OpenAI Chat Completions 的服务地址、模型名与 API Key。配置后，来信、最近对话、人设与脱敏知识库会发送到你填写的 AI 服务生成回复；不配置则只发送默认文案。</p>
+            <div class="field-grid">
+              <label class="field">AI 服务地址<input id="ai-base-url" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="例如：https://api.openai.com/v1" /></label>
+              <label class="field">模型名<input id="ai-model" type="text" autocomplete="off" spellcheck="false" placeholder="例如：gpt-4.1-mini" /></label>
+            </div>
+            <label class="field wide">AI API Key<input id="ai-api-key" type="password" autocomplete="new-password" spellcheck="false" placeholder="仅在此密码框输入；保存后不会再次显示" /></label>
+            <div class="key-row">
+              <label class="clear-key"><input id="clear-ai-api-key" type="checkbox" /> 删除已保存的 AI Key</label>
+              <p class="secret-state" id="ai-key-state">AI Key 未保存</p>
+            </div>
+          </section>
+
+          <section class="sub-section documents" aria-labelledby="documents-title">
+            <div class="sub-head"><div><p class="label">知识文件</p><h3 id="documents-title">上传 FAQ / 资料</h3></div></div>
+            <p class="service-note">仅上传已脱敏的业务 FAQ、产品与服务资料；支持 .txt 或 .md（单个文件最多 1 MB），保存在本机 SQLite。</p>
+            <div class="upload-row"><input id="knowledge-file" type="file" accept=".txt,.md,text/plain,text/markdown" /><button id="upload-file" class="button secondary" type="button">上传文件</button></div>
+            <ul class="document-list" id="document-list"><li>暂无文件</li></ul>
+          </section>
+
+          <div class="save-row"><span id="saved-at">尚未保存</span><button class="button primary" type="submit">保存设置</button></div>
+        </form>
+      </section>
+
+      <aside class="notice"><span aria-hidden="true">🔒</span><p>WAHA API Key 从不进入浏览器。AI Key 仅在你保存时由本机密码框提交一次，之后加密保存在 SQLite、不会回显、不会写入日志或导出；调用 AI 仅由后端完成。</p></aside>
+      <pre class="error" id="error" hidden></pre>
+    </main>
+    <script src="/app.js"></script>
+  </body>
+</html>

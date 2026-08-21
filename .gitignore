@@ -1,0 +1,7 @@
+.env
+data/*
+!data/.gitkeep
+sessions/*
+!sessions/.gitkeep
+.DS_Store
+Thumbs.db
