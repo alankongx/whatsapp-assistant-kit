@@ -323,8 +323,8 @@ async function generateAiReply(settings, conversationMessages) {
   const response = await fetch(aiChatCompletionsUrl(settings.aiBaseUrl.trim()), {
     method: 'POST',
     headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json', Accept: 'application/json' },
-    body: JSON.stringify({ model: settings.aiModel.trim(), messages: [{ role: 'system', content: system }, ...conversationMessages], temperature: 0.4 }),
-    signal: AbortSignal.timeout(20_000),
+    body: JSON.stringify({ model: settings.aiModel.trim(), messages: [{ role: 'system', content: system }, ...conversationMessages], temperature: 0.4, max_tokens: 400 }),
+    signal: AbortSignal.timeout(45_000),
   });
   if (!response.ok) throw new Error(`AI service returned HTTP ${response.status}`);
   const result = await response.json();
@@ -400,11 +400,22 @@ async function runReplyJob(job) {
       recordProcessing('REPLY_JOB', 'CONTEXT_ERROR', { detail: 'CONTEXT_READ_FAILED' });
       return updateReplyJob(job.jobId, 'FAILED', { failureCode: 'CONTEXT_READ_FAILED' });
     }
-    try {
-      reply = await generateAiReply(settings, conversationMessages);
+    let aiReply = null;
+    for (let attempt = 1; attempt <= 2 && !aiReply; attempt += 1) {
+      try {
+        aiReply = await generateAiReply(settings, conversationMessages);
+      } catch (error) {
+        const reason = error?.name === 'TimeoutError' ? 'TIMEOUT' : String(error?.message || error).slice(0, 120);
+        recordProcessing('REPLY_JOB', 'AI_ERROR', { detail: `AI_REQUEST_FAILED attempt ${attempt}: ${reason}` });
+        if (attempt < 2) await wait(3_000);
+      }
+    }
+    if (aiReply) {
+      reply = aiReply;
       replySource = 'AI_REPLY';
-    } catch {
-      recordProcessing('REPLY_JOB', 'AI_ERROR', { detail: 'AI_REQUEST_FAILED' });
+    } else if (reply) {
+      recordProcessing('REPLY_JOB', 'AI_FALLBACK', { detail: 'AI failed twice; sending default reply instead.' });
+    } else {
       return updateReplyJob(job.jobId, 'FAILED', { failureCode: 'AI_REQUEST_FAILED' });
     }
   }
