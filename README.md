@@ -3,7 +3,7 @@
 > **给 AI 助手（Codex / Claude / Cursor / 其他 Agent）的部署手册。**
 > 如果你是人类用户：把这个文件夹交给你的 AI 助手，对它说「请阅读 README.md，帮我在这台电脑上部署」。部署完成后请看 [USER_GUIDE.md](USER_GUIDE.md) 学习怎么用。
 
-一个完全跑在本机的 WhatsApp 自动回复助手：用二维码把你的 WhatsApp 号码连上，别人私聊你时，按你设定的时段自动回复——没配 AI 就发固定文案，配了 AI 就结合人设、系统提示词、知识库和最近 50 条对话生成自然回复。**不需要 WhatsApp Business API，不需要服务器，所有数据都在本机。**
+一个完全跑在本机的 WhatsApp 自动回复助手：用二维码把你的 WhatsApp 号码连上，别人私聊你时，按你设定的时段自动回复——没配 AI 就发固定文案，配了 AI 就结合人设、系统提示词、知识库和最近 50 条对话生成自然回复。还带四件事：**素材库**（目录 / 资料 / 视频，AI 判断客户索要时自动发送）、**真人接管**（你亲自回复过的会话机器人自动让路）、**自动跟进**（客户不回话时按序列轻跟进，带多道防封号频控）、以及**知识文件**。**不需要 WhatsApp Business API，不需要服务器，所有数据都在本机。**
 
 支持 macOS（Intel / Apple Silicon）和 Windows 10/11（需 WSL2）。唯一依赖是 Docker Desktop。
 
@@ -28,12 +28,14 @@
 whatsapp-assistant-kit/
 ├── README.md            本文件（给 AI 助手）
 ├── USER_GUIDE.md        给用户本人的使用说明
+├── CODEMAP.md           代码地图：模块、数据表、流程与数值参数（改代码前先读它）
 ├── docker-compose.yml   两个服务：waha（WhatsApp API）+ panel（面板 & 自动回复）
 ├── .env.example         配置模板（仅供阅读；真正的 .env 由 setup 脚本生成）
 ├── setup.sh             macOS / Linux 初始化脚本
 ├── setup.ps1            Windows PowerShell 初始化脚本
-├── panel/               面板源码（4 个文件，Node 22 原生运行，无依赖安装）
-├── data/                运行后出现 waha-panel.sqlite：设置、人设、知识库、去重记录
+├── panel/               面板源码（5 个文件，Node 22 原生运行，无依赖安装）
+├── tests/               纯逻辑测试：在仓库根目录跑 node --test（无需 Docker 与依赖）
+├── data/                运行后出现 waha-panel.sqlite：设置、人设、知识库、素材、跟进规则、去重记录
 └── sessions/            WhatsApp 登录态，重启不用重新扫码
 ```
 
@@ -44,7 +46,8 @@ whatsapp-assistant-kit/
                                    │  收到消息 → 带 HMAC 签名的 webhook（容器内网）
                                    ▼
 浏览器 127.0.0.1:3001 ◀──────── panel 容器（Node 22 + SQLite）
-                                   │  读最近对话 / 调用用户自己填的 AI 服务 / 模拟打字 / 发送回复
+                                   │  读最近对话 / 真人查重 / 调用用户自己填的 AI 服务 / 模拟打字 / 发送回复与素材
+                                   │  另有每 15 分钟一轮的自动跟进扫描（读 WAHA 会话总览，主动发跟进）
                                    ▼
                              用户填的 OpenAI 兼容 AI 服务（可选）
 ```
@@ -194,9 +197,11 @@ Invoke-RestMethod http://127.0.0.1:3001/api/status | ConvertTo-Json -Depth 5
 | 二维码一直「等待会话启动」 | 用户还没点「启动会话」；或会话状态是 `FAILED` → 再点一次启动；仍失败则 `docker compose restart waha`。 |
 | 扫码后状态卡在 `STARTING` | 正常要 10–30 秒；超过 2 分钟就 `docker compose restart waha`。 |
 | 会话 `FAILED` 且反复如此 | 手机端「关联设备」里把旧设备登出；停容器，**清空 `sessions/`**（会丢登录态，需要重新扫码），再启动。 |
-| 收到消息但不回复 | 依次检查：总开关或排班是否开启、是否在时段内、是不是群聊/媒体/自己发的（这些一律忽略）、`docker compose logs panel` 里 `REPLY_JOB` 的结果码（`DISABLED` / `OUTSIDE_SCHEDULE` / `AI_REQUEST_FAILED` / `CONTEXT_READ_FAILED` / `SEND_FAILED`）。 |
+| 收到消息但不回复 | 依次检查：总开关或排班是否开启、是否在时段内、是不是群聊/媒体/自己发的（这些一律忽略）、`docker compose logs panel` 里 `REPLY_JOB` 的结果码（`DISABLED` / `OUTSIDE_SCHEDULE` / `AI_REQUEST_FAILED` / `CONTEXT_READ_FAILED` / `SEND_FAILED`）。`HUMAN_REPLIED` / `ALREADY_ANSWERED` 不是故障：是真人接管检测发现这条已经有人回了，机器人主动收手。 |
 | 日志出现 `REJECTED_SIGNATURE` | 启动后改过 `.env` 的 HMAC 密钥但只重启了一个容器。`docker compose up -d --force-recreate`。 |
-| AI 回复失败 `AI_REQUEST_FAILED` | 服务地址要填到 `/v1`（面板会自动补 `/chat/completions`）、模型名拼写、Key 是否有效、服务是否超时（20 秒上限）。 |
+| AI 回复失败 `AI_REQUEST_FAILED` | 服务地址要填到 `/v1`（面板会自动补 `/chat/completions`）、模型名拼写、Key 是否有效、服务是否超时（90 秒上限，临时错误自动重试一次）。失败时若填了默认文案会发默认文案兜底。 |
+| 素材没跟着发出去 | 看 `REPLY_JOB` / `FOLLOW_UP` 里的 `ASSET_ERROR`；同一会话同一素材 7 天内只自动发一次（防重发是特性）；确认「给 AI 的说明」写清楚了什么时候发。 |
+| 自动跟进不发 | 依次检查：开关是否开启并保存、有没有步骤、是否在 09:00–22:00（北京时间）、近 24 小时是否已到上限、会话是否 `WORKING`；面板「立即扫描一轮」会把拦下的原因直接显示出来。只有**面板自动回复过的会话**才会被跟进（新开跟进时老会话不会被齐发，静默超过步骤间隔 + 7 天的也不补发）。 |
 
 ---
 
@@ -206,13 +211,14 @@ Invoke-RestMethod http://127.0.0.1:3001/api/status | ConvertTo-Json -Depth 5
 - AI API Key 由用户在面板密码框填写一次，AES-256-GCM 加密后存 SQLite，永不回显、不写日志。
 - WAHA → 面板的 webhook 带 SHA-512 HMAC 签名，签名不对直接拒绝；同一消息 ID 只处理一次。
 - 自动回复只处理**别人发来的私聊文字**；自己发的、群聊、状态、媒体、重复投递一律忽略。
-- 日志和数据库不保存号码、配对码、消息正文；时序状态只存会话哈希。AI 生成回复时读取的最近 50 条对话只在后端内存中使用。
+- 自动跟进只覆盖**面板自动回复过的会话**，且内置频控（24 小时上限、单轮 ≤5 条、09:00–22:00、90–240 秒随机间隔）；客户最后发言的会话绝不主动触达。
+- 日志和数据库不保存号码、配对码、消息正文；时序状态、跟进进度、机器人消息标记全部只存哈希（消息 ID 里内嵌的号码也不落库），存进库的错误信息会先抹掉长数字串。AI 生成回复时读取的最近 50 条对话只在后端内存中使用。素材文件是用户自己上传的资料，存本机 SQLite。
 - 所有端口只绑定 `127.0.0.1`。
 
 ---
 
 ## 7. 版本与来源
 
-- WAHA：<https://github.com/devlikeapro/waha>（Core 免费版，WEBJS 引擎），本套件锁定 `2026.8.1`，已验证面板依赖的接口（webhook HMAC 头、`presence`、`chats/{id}/messages`、`auth/request-code`）。不要随意改成 `latest`，大版本变化可能影响面板。
-- 面板：本仓库 `panel/`，Node 22 原生（`node:sqlite`），无第三方依赖。
-- 变更记录见 [CHANGELOG.md](CHANGELOG.md)。
+- WAHA：<https://github.com/devlikeapro/waha>（Core 免费版，WEBJS 引擎），本套件锁定 `2026.8.1`，已验证面板依赖的接口（webhook HMAC 头、`presence`、`chats/{id}/messages`、`chats/overview`、`sendText`、`sendFile`（2026.6.1 起免费）、`auth/request-code`）。不要随意改成 `latest`，大版本变化可能影响面板。
+- 面板：本仓库 `panel/`，Node 22 原生（`node:sqlite`），无第三方依赖。纯逻辑在 `panel/lib.mjs`，在仓库根目录跑 `node --test` 即可测试。
+- 变更记录见 [CHANGELOG.md](CHANGELOG.md)；模块与数据表地图见 [CODEMAP.md](CODEMAP.md)。

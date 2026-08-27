@@ -1,0 +1,100 @@
+# CODEMAP
+
+人和 Agent 动手改代码之前先读这份地图。部署流程见 `README.md`，用户使用说明见 `USER_GUIDE.md`。
+**铁律：改了模块 / 路由 / 数据表 / 数值参数，同一个 commit 里把这份地图改到位。**
+
+## 总览
+
+本机 Docker 双容器：`waha`（WhatsApp HTTP API，WEBJS 引擎，锁 `2026.8.1`）+ `panel`（Node 22 原生单进程，`node:sqlite`，**零第三方依赖**）。面板既是 Web UI（127.0.0.1:3001）也是全部自动化引擎：webhook 收消息 → 排自动回复任务；进程内定时器每 15 分钟扫一轮自动跟进。所有数据在 `data/waha-panel.sqlite` 与 `sessions/`。
+
+单会话架构：只管理名为 `default` 的一个 WAHA 会话，所有表都不带账号维度。
+
+## 文件
+
+```
+panel/
+  server.mjs   HTTP 服务 + 两套引擎（自动回复 / 自动跟进）+ 素材库 + 数据库 schema 与迁移
+  lib.mjs      纯逻辑：排班、拟人节奏、素材协议、跟进判定、AI 地址与错误分类（不碰库不发请求）
+  index.html   单页面板：会话连接 / 回复设置 / 素材库 / 自动跟进
+  app.js       前端逻辑（原生 JS，无框架）；跟进步骤编辑器持有内存态，后台刷新只更新计数不覆盖编辑
+  styles.css   单主题样式。注意：列表容器的 grid 轨道一律 minmax(0,1fr)，flex 里的 select 要 min-width:0，
+               否则长素材名（120 字）会按 min-content 撑破视口——这个坑修过一次，别退回去
+tests/
+  panel-lib.test.mjs  lib.mjs 的覆盖；仓库根目录跑 node --test
+setup.sh / setup.ps1  初始化：查 Docker、选镜像架构、生成 .env 随机密钥
+docker-compose.yml    waha + panel；webhook 走容器内网 http://panel:3001/webhooks/waha
+```
+
+## panel/server.mjs 模块顺序
+
+| 区块 | 职责 |
+| --- | --- |
+| schema | 建表 + `ensureColumn()` 加列迁移；启动时把遗留 QUEUED/RUNNING 任务标 `ABANDONED`（内存定时器不在了） |
+| WAHA 调用 | `waha()` 带超时（默认 30s，overview/messages 60s，sendFile 120s）；`sendText` / `sendFile` / `chatsOverview` / `readChatMessages`（过滤媒体与空正文、时间升序） |
+| AI | `buildSystemPrompt(settings, context, extra[])` 回复与跟进共用骨架；`generateAiReplyWithRetry` 临时错误重试一次、永久错误（`isPermanentAiError`）不重试 |
+| 素材库 | CRUD + `sendAsset`（上传→base64 附件；外链→按 send_mode 发链接或发附件）+ `sendAssetWithGuards`（7 天防重发、失败不拖垮正文、记机器人标记） |
+| 真人接管 | `recordBotMessage`（只存哈希）/ `botMessageMatcher`（回看 48h；查询失败返回 null，调用方跳过判定宁可多答）/ `markHumanReply`（只前移） |
+| 自动回复 | `processWebhookEvent`（过滤 + 去重 + 门禁）→ `scheduleReplyJob`（真人接管窗口内改兜底延迟，否则冷热延迟）→ `runReplyJob`（门禁复查 → 读上下文 → 真人查重① → AI/默认文案 → 剥素材标记 → 打字模拟 → 真人查重② → 发送 → 跟发素材 → 记账） |
+| 自动跟进 | `runFollowUpSweep`（互斥；顺路清 7 天前的机器人标记）→ 门禁 `followUpGate` → 会话总览 → 逐会话 `followUpDecision` → `sendFollowUp`（AI 失败回落模板；发送失败返回 aborted 中止本轮）；`/api/follow-up/run-now` 先做门禁预检把拦截原因返回给前端 |
+| 路由 | 静态文件用 `import.meta.dirname`（容器内 /app、本机测试都对）；素材路由 `/api/assets/:uuid(/file)` |
+
+## 数据表（data/waha-panel.sqlite）
+
+| 表 | 内容 |
+| --- | --- |
+| `settings` | 单行：开关、排班、文案、人设、提示词、知识库、AI 连接、`human_takeover_minutes` / `human_fallback_minutes`（加列一律走 `ensureColumn`） |
+| `secret_settings` | AI Key（AES-256-GCM，密钥 = PANEL_ENCRYPTION_KEY 的 sha256） |
+| `knowledge_documents` | 知识文件（.txt/.md ≤1MB） |
+| `dedupe_records` | webhook 消息去重（键 = 哈希） |
+| `processing_records` | 结果码流水（同时打进 console → docker logs；detail 只放代码不放号码正文） |
+| `reply_jobs` | 回复任务（QUEUED/RUNNING/SENT/CANCELLED/FAILED/ABANDONED + failure_code） |
+| `reply_timing_state` | 每会话最近一次成功发送时间（热对话判定；**兼当自动跟进的会话资格表**——有行才允许跟进） |
+| `human_reply_state` | 每会话最近一次真人回复时间（接管窗口判定；独立成表因为老表 last_success_at NOT NULL） |
+| `bot_messages` | 系统发出消息的标记：`message_id_hash` + `body_hash`（fromMe 无标记 = 真人；跟进扫描时清 7 天前的） |
+| `assets` / `asset_sends` | 素材（上传存 BLOB / 外链存 URL；send_mode 仅外链有意义）；发送记录（同会话同素材 7 天防重发） |
+| `follow_up_rules` | 单行：enabled、steps JSON、daily_cap |
+| `follow_up_states` | 每会话跟进进度：stage / stopped（客户回复 → stage 清零） |
+| `follow_up_sends` | 每次跟进发送日志（24h 频控计数 + 面板「最近跟进」展示；error 先 `scrubIdentifiers` 抹长数字） |
+
+所有 `conversation_hash` = HMAC-SHA256(PANEL_ENCRYPTION_KEY, `default:<chatId>`)；换加密密钥会使全部时序/进度状态失联（等于从零开始，不算数据损坏）。
+
+## 关键流程与设计取舍
+
+- **真人查重两道**：任务开跑读上下文查一次（这条之后已有我方回复 → `HUMAN_REPLIED`/`ALREADY_ANSWERED` 取消），AI 生成 + 打字模拟耗时不短，发送前再查最近 5 条。判定表读不到时跳过判定——宁可多答一句，不能因判定挂了漏回。
+- **读不到上下文**：配了 AI 就不回（`CONTEXT_READ_FAILED`，宁可漏回不发不知所云的话）；没配 AI 发默认文案不受影响。
+- **AI 失败回落默认文案**，`replySource` 仍记 `DEFAULT_REPLY`；没配默认文案才 `FAILED`。
+- **跟进会话资格 = reply_timing_state 有行**（面板成功发过消息的会话）。这是 lead-dashboard「只跟已建线索」在没有线索概念的本机版里的等价物：保证朋友家人的私聊永远不会被跟进。资格行也会由跟进发送本身刷新（markConversationSuccess），使客户随即回复时按热对话节奏接上。
+- **跟进是扫描制不是定时器制**：每轮用 WAHA 会话总览现算该发谁，重启零损失、天然幂等；代价是最长延迟一个扫描周期（15 分钟），对以「天」计的跟进无感。
+- **素材编号按创建时间升序**，与系统提示词里的列表一致；任务执行中用构建提示词时捕获的同一份列表，中途增删素材不会串位。
+
+## 数值参数集中表
+
+| 参数 | 值 | 所在 |
+| --- | --- | --- |
+| 冷 / 热对话延迟 | 20–100s / 1–5s（热窗口 30 分钟） | lib `replyDelayPlan` |
+| 打字模拟 | 每字 55–100ms，0.9–15s 封顶 | lib `typingDurationMs` |
+| AI 超时 / 重试 / max_tokens | 90s / 临时错误重试 1 次（间隔 3s）/ 15000 | server `aiTimeoutMs` 等 |
+| 上下文条数 | 50 | server `contextLimit` |
+| 真人接管窗口 / 兜底延迟 | 默认 60 分钟（0=关）/ 默认 10 分钟（+0–60s 随机） | settings 两列 |
+| 机器人标记回看 / 保留 | 48h / 7 天 | server `botMessageMatcher` / sweep 清理 |
+| 素材上限 / 类型 / 防重发 | 15MB / pdf jpg jpeg png webp mp4 / 同会话同素材 7 天 | lib `asset*` |
+| 跟进步骤 | ≤5 步；间隔 4h–90 天；话术 ≤2000 字 | lib `followUp*` |
+| 跟进频控 | 24h 上限默认 10（≤100）；单轮 ≤5；09:00–22:00（Asia/Shanghai）；条间 90–240s | lib `followUp*` |
+| 跟进扫描 | 启动后 2 分钟首扫，之后每 15 分钟；会话总览取 200 条 | server `followUpSweep*` |
+| 冷启动保护 | 过点 7 天不补发 | lib `followUpFireWindowHours` |
+| webhook / 知识文件 / JSON 体积 | 2MB / 1MB / 200KB | server `readBuffer` / `readJson` |
+
+## 结果码速查（processing_records / reply_jobs / follow_up_sends）
+
+- 回复任务：`QUEUED`(HOT_DELAY/COLD_DELAY/HUMAN_WAIT_DELAY) → `SENT` | `CANCELLED`(DISABLED / OUTSIDE_SCHEDULE / HUMAN_REPLIED / ALREADY_ANSWERED / NO_REPLY_TEXT) | `FAILED`(CONTEXT_READ_FAILED / AI_REQUEST_FAILED / SEND_FAILED / REPLY_JOB_FAILED) | `ABANDONED`(RESTARTED)
+- webhook：`IGNORED_*`（NOT_MESSAGE / SELF / NON_PRIVATE / NON_TEXT / NO_MESSAGE_ID / DUPLICATE / DISABLED / OUTSIDE_SCHEDULE）
+- 跟进 run-now 拦截原因：`ALREADY_RUNNING` / `DISABLED` / `NO_STEPS` / `OUTSIDE_WINDOW` / `CAP_REACHED` / `SESSION_NOT_WORKING`
+- 素材：`ASSET_ERROR`（跟发失败不影响正文结果）
+
+## 开发约定
+
+- `lib.mjs` 只放纯函数，动它先在仓库根目录跑 `node --test`；带库、带 HTTP 的逻辑一律在 `server.mjs`。
+- UI 改动要自测遮挡与溢出：DOM 测量（可点元素两两重叠、内容撑破容器、超出视口右缘），至少过 1600/1120/1000/820/640/520/390 这些宽度，并用 120 字长素材名做极端内容。
+- 操作反馈显示在对应按钮附近的 `.inline-status`，不要塞进页面底部的全局错误框。
+- 隐私红线：号码、消息正文、原始消息 ID 不落库不进日志；新入库的错误信息先过 `scrubIdentifiers`。
+- 升级 WAHA 版本前对照 README §7 列出的接口清单逐个验证。

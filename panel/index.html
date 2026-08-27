@@ -99,6 +99,15 @@
           <label class="field wide">系统提示词<textarea id="system-prompt" rows="5" placeholder="补充回复边界，例如：不确定的价格、库存和交期请先确认，不要猜测。"></textarea></label>
           <label class="field wide">业务 FAQ / 知识库（仅脱敏参考）<textarea id="knowledge-base" rows="7" placeholder="仅粘贴已脱敏的产品、服务与 FAQ。不要填写姓名、电话、邮箱、地址、订单、报价单或其他可识别信息。"></textarea></label>
 
+          <section class="sub-section" aria-labelledby="takeover-title">
+            <div class="sub-head"><div><p class="label">真人接管</p><h3 id="takeover-title">你亲自回复时，机器人让路</h3></div></div>
+            <p class="service-note">你在手机或电脑上亲自回复过的会话，接管窗口内新来的消息不再秒回，而是等「兜底延迟」后再检查一次：你已经回了就不发，仍没人回才补一条。发送前还会再核对一次，杜绝你和机器人同时回复。接管窗口填 0 表示关闭此检测。</p>
+            <div class="field-grid">
+              <label class="field">接管窗口（分钟，0 = 关闭）<input id="human-takeover-minutes" type="number" min="0" max="1440" step="1" inputmode="numeric" /></label>
+              <label class="field">兜底延迟（分钟）<input id="human-fallback-minutes" type="number" min="1" max="120" step="1" inputmode="numeric" /></label>
+            </div>
+          </section>
+
           <section class="sub-section ai-service" aria-labelledby="ai-service-title">
             <div class="sub-head"><div><p class="label">AI 服务</p><h3 id="ai-service-title">自行填写模型连接</h3></div></div>
             <p class="service-note">填写兼容 OpenAI Chat Completions 的服务地址、模型名与 API Key。配置后，来信、最近对话、人设与脱敏知识库会发送到你填写的 AI 服务生成回复；不配置则只发送默认文案。</p>
@@ -124,7 +133,73 @@
         </form>
       </section>
 
-      <aside class="notice"><span aria-hidden="true">🔒</span><p>WAHA API Key 从不进入浏览器。AI Key 仅在你保存时由本机密码框提交一次，之后加密保存在 SQLite、不会回显、不会写入日志或导出；调用 AI 仅由后端完成。</p></aside>
+      <section class="memory-panel" aria-labelledby="assets-title">
+        <div class="memory-title">
+          <div><p class="label">素材</p><h2 id="assets-title">素材库</h2></div>
+          <span class="db-state" id="assets-count">0 份素材</span>
+        </div>
+        <p class="memory-intro">素材给两处用：客户在对话里索要目录、资料、报价单时，AI 自动挑最匹配的一份发出去（一次只发一份，同一人 7 天内不重发同一份）；自动跟进的步骤也可以附带素材。「给 AI 的说明」写清什么时候发哪份，AI 全靠它判断。</p>
+
+        <div class="asset-add">
+          <div class="asset-add-block">
+            <p class="label">上传文件 · PDF / JPG / PNG / WebP / MP4，单个 ≤ 15 MB</p>
+            <div class="asset-form">
+              <input id="asset-file" type="file" accept=".pdf,.jpg,.jpeg,.png,.webp,.mp4" />
+              <input id="asset-file-name" type="text" maxlength="120" autocomplete="off" placeholder="素材名称，如：2026 产品目录（不填用文件名）" />
+              <input id="asset-file-description" type="text" maxlength="500" autocomplete="off" placeholder="给 AI 的说明：什么时候发这份素材" />
+              <button id="asset-upload" class="button secondary" type="button">上传素材</button>
+            </div>
+          </div>
+          <div class="asset-add-block">
+            <p class="label">或填外部链接 · 你网站媒体库里的文件</p>
+            <div class="asset-form">
+              <input id="asset-url" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://…" />
+              <input id="asset-url-name" type="text" maxlength="120" autocomplete="off" placeholder="素材名称" />
+              <input id="asset-url-description" type="text" maxlength="500" autocomplete="off" placeholder="给 AI 的说明：什么时候发这份素材" />
+              <div class="asset-url-actions">
+                <select id="asset-url-mode" aria-label="发送方式"><option value="link">发链接（对方点开看）</option><option value="file">发附件（WAHA 抓取后作为文件发）</option></select>
+                <button id="asset-url-add" class="button secondary" type="button">添加链接素材</button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <p class="inline-status" id="assets-status" role="status"></p>
+        <ul class="asset-list" id="asset-list"><li class="empty-line">暂无素材。上传目录 PDF 或填一个链接，AI 就能在客户索要时自动发送。</li></ul>
+      </section>
+
+      <section class="memory-panel" aria-labelledby="follow-up-title">
+        <div class="memory-title">
+          <div><p class="label">主动触达</p><h2 id="follow-up-title">自动跟进</h2></div>
+          <span class="db-state" id="follow-up-count">近 24 小时已发 0 条</span>
+        </div>
+        <p class="memory-intro">客户不回话时，按下面的步骤依次发跟进消息。只跟进<strong>本助手自动回复过的会话</strong>——朋友家人的日常聊天不会被碰；客户最后发言的会话绝不跟进，对方一回复，序列自动清零重来。内置四道防封号频控：每 24 小时上限（可调，建议保守）、单轮扫描最多 5 条、只在北京时间 09:00–22:00 发送、两条之间随机间隔 90–240 秒并模拟打字。</p>
+
+        <div class="toggle-row">
+          <label for="follow-up-enabled" class="switch"><input id="follow-up-enabled" type="checkbox" role="switch" /><span class="track"></span><span class="switch-text">启用自动跟进</span></label>
+          <span id="follow-up-state" class="switch-state">关闭</span>
+        </div>
+
+        <div id="follow-up-steps" class="step-list"></div>
+        <div class="step-actions">
+          <button id="follow-up-add-step" class="button secondary" type="button">+ 添加步骤</button>
+          <label class="cap-field">每 24 小时上限<input id="follow-up-daily-cap" type="number" min="1" max="100" step="1" inputmode="numeric" />条</label>
+        </div>
+
+        <div class="save-row">
+          <span class="inline-status" id="follow-up-status" role="status">跟进设置尚未保存</span>
+          <div class="save-row-actions">
+            <button id="follow-up-run-now" class="button secondary" type="button">立即扫描一轮</button>
+            <button id="follow-up-save" class="button primary" type="button">保存跟进设置</button>
+          </div>
+        </div>
+        <p class="service-note">「立即扫描一轮」按已保存的规则跑（有改动先保存），照常受全部频控约束；结果稍后出现在下方「最近跟进」。平时不用点——面板每 15 分钟自动扫描。</p>
+        <div class="recent-sends" id="follow-up-recent" hidden>
+          <p class="label">最近 10 次跟进</p>
+          <ul id="follow-up-recent-list"></ul>
+        </div>
+      </section>
+
+      <aside class="notice"><span aria-hidden="true">🔒</span><p>WAHA API Key 从不进入浏览器。AI Key 仅在你保存时由本机密码框提交一次，之后加密保存在 SQLite、不会回显、不会写入日志或导出；调用 AI 仅由后端完成。消息记录、号码不落库：会话与消息一律以哈希记录。</p></aside>
       <pre class="error" id="error" hidden></pre>
     </main>
     <script src="/app.js"></script>

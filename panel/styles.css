@@ -33,7 +33,7 @@ body {
 }
 h1, h2, h3 { margin: 0; font-weight: 650; letter-spacing: -.01em; }
 p { margin: 0; }
-button, input, textarea { font-family: inherit; font-size: inherit; color: inherit; }
+button, input, select, textarea { font-family: inherit; font-size: inherit; color: inherit; }
 button { cursor: pointer; }
 [hidden] { display: none !important; }
 button:disabled { cursor: not-allowed; opacity: .45; }
@@ -113,10 +113,12 @@ input:focus-visible, textarea:focus-visible, button:focus-visible {
 .pair-code strong { font-family: var(--mono); font-size: 22px; letter-spacing: .14em; color: var(--ink); }
 
 /* 输入控件 */
-input[type=text], input[type=url], input[type=password], input[type=tel], input[type=time], textarea {
+input[type=text], input[type=url], input[type=password], input[type=tel], input[type=time], input[type=number], select, textarea {
   width: 100%; border: 1px solid var(--line-strong); border-radius: var(--radius-sm); background: var(--surface);
   padding: 10px 12px; font-size: 14px; line-height: 1.45; transition: border-color .15s, box-shadow .15s;
 }
+/* 下拉的候选项可能很长（素材名最长 120 字）；不封顶会把整行撑出视口 */
+select { max-width: 100%; }
 input:focus, textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(31, 164, 99, .14); outline: none; }
 textarea { resize: vertical; min-height: 84px; }
 input[type=checkbox] { accent-color: var(--accent); width: 17px; height: 17px; margin: 0; }
@@ -182,15 +184,66 @@ legend { padding: 0 6px; font-size: 13px; font-weight: 600; color: var(--muted);
 .notice p { font-size: 13px; color: var(--muted); }
 .error { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--danger-soft); color: #7a2a20; border: 1px solid #f0c7c0; border-radius: var(--radius-sm); padding: 14px 16px; font: 13px/1.5 var(--mono); margin-top: 16px; }
 
+/* 行内状态提示（显示在对应按钮附近，替代页面底部的全局错误框） */
+.inline-status { font-size: 13px; color: var(--muted); min-height: 1.3em; overflow-wrap: anywhere; }
+.inline-status.is-error { color: var(--danger); }
+.empty-line { color: var(--muted); font-size: 13px; padding: 12px 0; }
+
+/* 素材库 */
+.asset-add { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; margin-bottom: 12px; }
+.asset-add-block { border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface-2); padding: 14px 16px; display: grid; gap: 10px; align-content: start; }
+.asset-form { display: grid; gap: 8px; }
+.asset-url-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.asset-url-actions select { flex: 1; min-width: 0; width: auto; }
+/* 轨道钉成 minmax(0,1fr)：默认 auto 轨道的下限是内容 min-content，长素材名会把整列撑出视口 */
+.asset-list { list-style: none; padding: 0; margin: 10px 0 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.asset-list .empty-line { padding: 4px 0; }
+.asset-row { border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface); padding: 12px 14px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.asset-row-head { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.asset-index { flex: none; display: grid; place-items: center; min-width: 22px; height: 22px; border-radius: 7px; background: var(--accent-soft); color: var(--accent-ink); font-family: var(--mono); font-size: 12px; font-weight: 700; padding: 0 4px; }
+.asset-meta { flex: 1; min-width: 0; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.asset-row-buttons { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+.asset-edit-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr); gap: 8px; }
+.asset-edit-grid.with-mode { grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr) auto; }
+.asset-edit-grid select { width: auto; }
+
+/* 自动跟进 */
+.step-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; margin: 4px 0 14px; }
+.step-card { border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface-2); padding: 12px 14px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.step-head { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.step-head strong { font-size: 14px; white-space: nowrap; }
+.step-days { display: inline-flex; gap: 6px; align-items: center; font-size: 13px; font-weight: 600; white-space: nowrap; }
+.step-days input { width: 74px; padding: 6px 8px; font-size: 13px; font-family: var(--mono); }
+/* min-width:0 允许 flex 收缩到行宽以内；否则长素材名的下拉按 min-content 撑破整行 */
+.step-head select { width: auto; min-width: 0; padding: 7px 8px; font-size: 13px; }
+.step-card textarea { min-height: 56px; }
+.step-hint { font-size: 12px; color: var(--muted); }
+.step-actions { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }
+.cap-field { display: inline-flex; gap: 8px; align-items: center; font-size: 13px; font-weight: 600; }
+.cap-field input { width: 74px; padding: 6px 8px; font-size: 13px; font-family: var(--mono); }
+.save-row-actions { display: flex; gap: 10px; flex-wrap: wrap; }
+.save-row .inline-status { flex: 1; min-width: 0; }
+.recent-sends { margin-top: 16px; border-top: 1px solid var(--line); padding-top: 14px; }
+.recent-sends ul { list-style: none; padding: 0; margin: 6px 0 0; }
+.recent-sends li { display: grid; grid-template-columns: auto auto minmax(0, 1fr); gap: 12px; align-items: baseline; border-bottom: 1px solid var(--line); padding: 8px 0; font-size: 13px; color: var(--muted); }
+.recent-sends li span:last-child { overflow-wrap: anywhere; }
+.recent-sends li .is-error { color: var(--danger); }
+
 /* 响应式 */
 @media (max-width: 980px) {
   .schedule { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .asset-add { grid-template-columns: 1fr; }
 }
 @media (max-width: 720px) {
   .shell { width: min(100% - 24px, 1120px); padding-top: 22px; }
   .grid { grid-template-columns: 1fr; }
   .field-grid { grid-template-columns: 1fr; }
   .schedule { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .asset-edit-grid, .asset-edit-grid.with-mode { grid-template-columns: 1fr; }
+  .asset-edit-grid select { width: 100%; }
+  .save-row { flex-wrap: wrap; }
+  .save-row .inline-status { flex-basis: 100%; }
+  .recent-sends li { grid-template-columns: 1fr; gap: 2px; }
   .memory-panel { padding: 20px 18px; }
   .card { padding: 18px; }
   .qr-row { flex-direction: column; }
