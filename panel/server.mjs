@@ -11,6 +11,8 @@ import {
   assetMimeForFilename,
   assetNameMax,
   assetPromptSection,
+  conversationReplyDailyCap,
+  conversationReplyHourlyCap,
   defaultWeeklySchedule,
   extractAssetMarkers,
   extractWahaMessageId,
@@ -18,18 +20,22 @@ import {
   followUpDecision,
   followUpMaxPerSweep,
   followUpSpacingMs,
+  hasRepeatedInbound,
   isPermanentAiError,
   isPrivateChatId,
   isWithinFollowUpWindow,
   isWithinSchedule,
+  loopSilenceMs,
   normalizeFollowUpDailyCap,
   normalizeFollowUpSteps,
   normalizeSchedule,
+  parseReplyAiDailyLimit,
   randomInteger,
   replyDelayPlan,
   scrubIdentifiers,
   toSeconds,
   typingDurationMs,
+  updateQuickReplyStrikes,
 } from './lib.mjs';
 
 const port = 3001;
@@ -179,6 +185,19 @@ database.exec(`
     asset_id TEXT,
     created_at TEXT NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS conversation_guard (
+    conversation_hash TEXT PRIMARY KEY,
+    quick_rounds INTEGER NOT NULL DEFAULT 0,
+    quick_counted_at TEXT,
+    silenced_until TEXT,
+    updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS ai_calls (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS ai_calls_created ON ai_calls (created_at);
 `);
 database.prepare("UPDATE reply_jobs SET status = 'ABANDONED', failure_code = 'RESTARTED', completed_at = ? WHERE status IN ('QUEUED', 'RUNNING')")
   .run(new Date().toISOString());
@@ -467,23 +486,44 @@ function aiConfigured(settings) {
   return Boolean(settings.aiApiKeyConfigured && settings.aiBaseUrl.trim() && settings.aiModel.trim());
 }
 
+// 每天（滚动 24 小时）的回复 AI 调用上限：对面也是机器人时无限对聊烧 token 的最后保险丝
+const replyAiDailyLimit = parseReplyAiDailyLimit(process.env.REPLY_AI_DAILY_LIMIT);
+
+function recordAiCallAttempt(status) {
+  database.prepare('INSERT INTO ai_calls (status, created_at) VALUES (?, ?)').run(status, new Date().toISOString());
+}
+
+/** 滚动 24 小时的 AI 调用（含跟进生成、含失败尝试）达到上限？达到返回上限值。 */
+function aiBudgetExhausted() {
+  const since = new Date(Date.now() - 24 * 3_600_000).toISOString();
+  const row = database.prepare('SELECT COUNT(*) AS count FROM ai_calls WHERE created_at >= ?').get(since);
+  return (row?.count ?? 0) >= replyAiDailyLimit ? replyAiDailyLimit : null;
+}
+
 async function generateAiReply(settings, system, conversationMessages) {
   const key = configuredAiKey();
   if (!key) throw new Error('AI key is not configured');
-  const response = await fetch(aiChatCompletionsUrl(settings.aiBaseUrl.trim()), {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json', Accept: 'application/json' },
-    body: JSON.stringify({ model: settings.aiModel.trim(), messages: [{ role: 'system', content: system }, ...conversationMessages], temperature: 0.4, max_tokens: aiMaxTokens }),
-    signal: AbortSignal.timeout(aiTimeoutMs),
-  });
-  const payload = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    const detail = typeof payload.error === 'string' ? payload.error : payload.error?.message;
-    throw new Error(`${detail || 'AI service error'} (HTTP ${response.status})`);
+  try {
+    const response = await fetch(aiChatCompletionsUrl(settings.aiBaseUrl.trim()), {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ model: settings.aiModel.trim(), messages: [{ role: 'system', content: system }, ...conversationMessages], temperature: 0.4, max_tokens: aiMaxTokens }),
+      signal: AbortSignal.timeout(aiTimeoutMs),
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const detail = typeof payload.error === 'string' ? payload.error : payload.error?.message;
+      throw new Error(`${detail || 'AI service error'} (HTTP ${response.status})`);
+    }
+    const reply = payload?.choices?.[0]?.message?.content;
+    if (typeof reply !== 'string' || !reply.trim()) throw new Error('AI service returned no reply text');
+    recordAiCallAttempt('completed');
+    return reply.trim().slice(0, 4_000);
+  } catch (error) {
+    // 失败尝试也记账：预算按真实发起的请求数算
+    recordAiCallAttempt('failed');
+    throw error;
   }
-  const reply = payload?.choices?.[0]?.message?.content;
-  if (typeof reply !== 'string' || !reply.trim()) throw new Error('AI service returned no reply text');
-  return reply.trim().slice(0, 4_000);
 }
 
 /** 超时、中转抖动这类临时错误重试一次；永久错误（Key 无效、欠费、模型不存在）不重试。 */
@@ -635,6 +675,55 @@ function markConversationSuccess(conversationHash) {
     .run(conversationHash, now, now);
 }
 
+// ---- 防对话循环（对面也是机器人时不能无限对聊烧 token）----
+
+/** 会话静默：疑似机器人对聊 / 复读时挂起 24 小时，静默期内来消息不排任务。 */
+function silenceConversation(conversationHash, reason) {
+  const now = new Date().toISOString();
+  const until = new Date(Date.now() + loopSilenceMs).toISOString();
+  recordProcessing('LOOP_GUARD', reason, { detail: `Conversation silenced until ${until}.` });
+  database.prepare('INSERT INTO conversation_guard (conversation_hash, quick_rounds, quick_counted_at, silenced_until, updated_at) VALUES (?, 0, NULL, ?, ?) ON CONFLICT(conversation_hash) DO UPDATE SET quick_rounds = 0, quick_counted_at = NULL, silenced_until = excluded.silenced_until, updated_at = excluded.updated_at')
+    .run(conversationHash, until, now);
+}
+
+/**
+ * webhook 入口的三道防循环检查（ISO 字符串按字典序比较即时间序）：
+ * ① 静默期内不排任务；② 秒回连击 —— 我方发出后 <20s 收到回复计一击（同次发送多条只记一击，
+ * 慢回复清零），连续 6 击判定对面是机器人并静默 24h；③ 单会话频控硬闸（1h 15 条 / 24h 30 条）。
+ * dryRun（模拟器）只判定不落库。命中返回 { outcome, detail }，放行返回 null。
+ */
+function conversationLoopGuard(conversationHash, inboundAtMs, { mutate = true } = {}) {
+  const guard = database.prepare('SELECT quick_rounds, quick_counted_at, silenced_until FROM conversation_guard WHERE conversation_hash = ?').get(conversationHash);
+  if (guard?.silenced_until && Date.parse(guard.silenced_until) > Date.now()) {
+    return { outcome: 'IGNORED_SILENCED', detail: 'Conversation is silenced by the loop guard.' };
+  }
+  const timing = database.prepare('SELECT last_success_at FROM reply_timing_state WHERE conversation_hash = ?').get(conversationHash);
+  const lastSuccessAtMs = timing ? Date.parse(timing.last_success_at) : NaN;
+  const strikes = updateQuickReplyStrikes({
+    quickRounds: guard?.quick_rounds ?? 0,
+    quickCountedAtMs: guard?.quick_counted_at ? Date.parse(guard.quick_counted_at) : null,
+    lastSuccessAtMs: Number.isFinite(lastSuccessAtMs) ? lastSuccessAtMs : null,
+    inboundAtMs,
+  });
+  if (strikes.tripped) {
+    if (mutate) silenceConversation(conversationHash, 'BOT_SUSPECTED');
+    return { outcome: 'IGNORED_BOT_SUSPECTED', detail: 'Six consecutive instant replies; the peer looks like a bot. Silenced for 24h.' };
+  }
+  if (mutate && strikes.changed) {
+    const now = new Date().toISOString();
+    database.prepare('INSERT INTO conversation_guard (conversation_hash, quick_rounds, quick_counted_at, silenced_until, updated_at) VALUES (?, ?, ?, NULL, ?) ON CONFLICT(conversation_hash) DO UPDATE SET quick_rounds = excluded.quick_rounds, quick_counted_at = excluded.quick_counted_at, updated_at = excluded.updated_at')
+      .run(conversationHash, strikes.quickRounds, strikes.quickCountedAtMs === null ? null : new Date(strikes.quickCountedAtMs).toISOString(), now);
+  }
+  const daySince = new Date(Date.now() - 24 * 3_600_000).toISOString();
+  const sent = database.prepare("SELECT created_at FROM reply_jobs WHERE conversation_hash = ? AND status = 'SENT' AND created_at >= ?").all(conversationHash, daySince);
+  if (sent.length >= conversationReplyDailyCap) return { outcome: 'IGNORED_LOOP_GUARDED', detail: `Conversation hit the 24h auto-reply cap (${conversationReplyDailyCap}).` };
+  const hourSince = new Date(Date.now() - 3_600_000).toISOString();
+  if (sent.filter((row) => row.created_at >= hourSince).length >= conversationReplyHourlyCap) {
+    return { outcome: 'IGNORED_LOOP_GUARDED', detail: `Conversation hit the hourly auto-reply cap (${conversationReplyHourlyCap}).` };
+  }
+  return null;
+}
+
 async function readConversationMessages(sessionName, chatId, incomingMessage) {
   const recent = await readChatMessages(sessionName, chatId, contextLimit);
   if (!recent.some((message) => message.id === incomingMessage.id)) {
@@ -652,7 +741,15 @@ async function runReplyJob(job) {
   if (!settings.globalAutoReplyEnabled && !settings.autoReplyEnabled) return updateReplyJob(job.jobId, 'CANCELLED', { failureCode: 'DISABLED' });
   if (!settings.globalAutoReplyEnabled && !isWithinSchedule(settings.weeklySchedule, settings.timezone)) return updateReplyJob(job.jobId, 'CANCELLED', { failureCode: 'OUTSIDE_SCHEDULE' });
 
-  const useAi = aiConfigured(settings);
+  // 日预算保险丝：滚动 24 小时 AI 调用达到上限后不再调 AI，改发默认话术
+  let useAi = aiConfigured(settings);
+  if (useAi) {
+    const budget = aiBudgetExhausted();
+    if (budget) {
+      useAi = false;
+      recordProcessing('REPLY_JOB', 'AI_BUDGET_EXHAUSTED', { detail: `24h reply AI calls reached ${budget} (REPLY_AI_DAILY_LIMIT); falling back to the default reply.` });
+    }
+  }
   const assets = assetList();
   let reply = settings.defaultReply.trim();
   let replySource = 'DEFAULT_REPLY';
@@ -670,6 +767,12 @@ async function runReplyJob(job) {
       recordProcessing('REPLY_JOB', 'CONTEXT_ERROR', { detail: 'CONTEXT_READ_FAILED' });
       return updateReplyJob(job.jobId, 'FAILED', { failureCode: 'CONTEXT_READ_FAILED' });
     }
+  }
+
+  // 防循环·复读检测：对方最近 4 条消息正文完全相同（简陋 bot 的典型行为），静默 24 小时
+  if (contextOk && hasRepeatedInbound(recent)) {
+    silenceConversation(job.conversationHash, 'REPEATED_INBOUND');
+    return updateReplyJob(job.jobId, 'CANCELLED', { failureCode: 'REPEATED_INBOUND' });
   }
 
   // 真人查重（第一道）：这条消息之后我方已有任何回复就收手；顺带刷新真人接管时间戳。
@@ -789,6 +892,14 @@ async function processWebhookEvent(event, { dryRun = false } = {}) {
   if (!settings.globalAutoReplyEnabled && !settings.autoReplyEnabled) return ignored('IGNORED_DISABLED', 'Auto-reply switches are off.');
   if (!settings.globalAutoReplyEnabled && !isWithinSchedule(settings.weeklySchedule, settings.timezone)) return ignored('IGNORED_OUTSIDE_SCHEDULE', `Outside configured ${settings.timezone} schedule.`);
 
+  // 防对话循环：静默期 → 秒回连击判机器人 → 单会话频控硬闸（模拟器只判定不落库）
+  const guarded = conversationLoopGuard(
+    anonymousHash(`${sessionName}:${payload.from}`),
+    (toSeconds(payload.timestamp) || Math.floor(Date.now() / 1000)) * 1000,
+    { mutate: !dryRun },
+  );
+  if (guarded) return ignored(guarded.outcome, guarded.detail);
+
   if (dryRun) {
     const plan = timingPlan(anonymousHash(`${sessionName}:${payload.from}`));
     return { accepted: true, outcome: 'SIMULATED_QUEUED', hot: plan.hot, delayMs: plan.delayMs, dryRun: true };
@@ -858,6 +969,8 @@ function followUpGate(rules, settings) {
 async function generateFollowUpText(sessionName, settings, item) {
   try {
     if (!aiConfigured(settings)) return null;
+    // 与自动回复共用一个日预算池：用完退回模板，不再烧 token
+    if (aiBudgetExhausted()) return null;
     const recent = await readChatMessages(sessionName, item.chatId, contextLimit);
     if (!recent.length) return null;
     const conversation = recent.map((message) => ({ role: message.fromMe ? 'assistant' : 'user', content: message.body }));
@@ -922,6 +1035,7 @@ async function runFollowUpSweep() {
   try {
     // 顺路清掉过期的机器人消息标记（真人检测只回看 48h，留 7 天余量）
     database.prepare('DELETE FROM bot_messages WHERE created_at < ?').run(new Date(Date.now() - 7 * 24 * 3_600_000).toISOString());
+    database.prepare('DELETE FROM ai_calls WHERE created_at < ?').run(new Date(Date.now() - 7 * 24 * 3_600_000).toISOString());
     const rules = getFollowUpRules();
     const settings = getSettings();
     const gate = followUpGate(rules, settings);

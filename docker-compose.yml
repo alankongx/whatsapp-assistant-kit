@@ -39,6 +39,8 @@ services:
     environment:
       WAHA_API_KEY: ${WAHA_API_KEY}
       PANEL_ENCRYPTION_KEY: ${PANEL_ENCRYPTION_KEY}
+      # 每天（滚动 24 小时）回复 AI 调用上限：对面也是机器人时无限对聊烧 token 的最后保险丝
+      REPLY_AI_DAILY_LIMIT: ${REPLY_AI_DAILY_LIMIT:-500}
       WAHA_WEBHOOK_HMAC_KEY: ${WAHA_WEBHOOK_HMAC_KEY}
       WAHA_BASE_URL: http://waha:3000
       DATABASE_PATH: /data/waha-panel.sqlite

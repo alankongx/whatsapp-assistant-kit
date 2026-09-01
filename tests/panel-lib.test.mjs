@@ -21,6 +21,10 @@ import {
   scrubIdentifiers,
   toSeconds,
   typingDurationMs,
+  hasRepeatedInbound,
+  parseReplyAiDailyLimit,
+  quickReplyStrikeLimit,
+  updateQuickReplyStrikes,
 } from '../panel/lib.mjs';
 
 // ---- 素材协议 ----
@@ -200,4 +204,43 @@ test('scrubIdentifiers 抹掉长数字串并截断', () => {
   assert.equal(scrubIdentifiers('chat 8613800001111@c.us not found'), 'chat …@c.us not found');
   assert.equal(scrubIdentifiers('x'.repeat(500)).length, 200);
   assert.equal(scrubIdentifiers(null), '');
+});
+
+test('秒回连击：20 秒内回复计一击，连续六击触发', () => {
+  let state = { quickRounds: 0, quickCountedAtMs: null };
+  for (let round = 1; round <= quickReplyStrikeLimit; round += 1) {
+    const sentAt = round * 100_000;
+    const result = updateQuickReplyStrikes({ ...state, lastSuccessAtMs: sentAt, inboundAtMs: sentAt + 5_000 });
+    state = { quickRounds: result.quickRounds, quickCountedAtMs: result.quickCountedAtMs };
+    assert.equal(result.quickRounds, round);
+    assert.equal(result.tripped, round >= quickReplyStrikeLimit);
+  }
+});
+
+test('同一次发送后的多条秒回只记一击；慢回复清零；我方没发过不计不清', () => {
+  const first = updateQuickReplyStrikes({ quickRounds: 0, quickCountedAtMs: null, lastSuccessAtMs: 1_000_000, inboundAtMs: 1_010_000 });
+  assert.equal(first.quickRounds, 1);
+  const second = updateQuickReplyStrikes({ quickRounds: 1, quickCountedAtMs: first.quickCountedAtMs, lastSuccessAtMs: 1_000_000, inboundAtMs: 1_013_000 });
+  assert.equal(second.quickRounds, 1);
+  assert.equal(second.changed, false);
+  const slow = updateQuickReplyStrikes({ quickRounds: 5, quickCountedAtMs: 900_000, lastSuccessAtMs: 1_000_000, inboundAtMs: 1_025_000 });
+  assert.equal(slow.quickRounds, 0);
+  const noSend = updateQuickReplyStrikes({ quickRounds: 5, quickCountedAtMs: null, lastSuccessAtMs: null, inboundAtMs: 1_000_000 });
+  assert.equal(noSend.quickRounds, 5);
+  assert.equal(noSend.changed, false);
+});
+
+test('复读检测：对方最近 4 条正文完全相同才触发', () => {
+  const inbound = (body, timestamp) => ({ id: `m${timestamp}`, timestamp, fromMe: false, body });
+  const outbound = (body, timestamp) => ({ id: `o${timestamp}`, timestamp, fromMe: true, body });
+  assert.equal(hasRepeatedInbound([outbound('hi', 1), inbound('Buy now!', 2), inbound('Buy now!', 3), inbound(' Buy now! ', 4), inbound('Buy now!', 5)]), true);
+  assert.equal(hasRepeatedInbound([inbound('Buy now!', 1), inbound('Buy now!', 2), inbound('Hello', 3), inbound('Buy now!', 4)]), false);
+  assert.equal(hasRepeatedInbound([inbound('Buy now!', 1), inbound('Buy now!', 2), inbound('Buy now!', 3)]), false);
+});
+
+test('REPLY_AI_DAILY_LIMIT 解析：默认 500，非法值回退', () => {
+  assert.equal(parseReplyAiDailyLimit(undefined), 500);
+  assert.equal(parseReplyAiDailyLimit('800'), 800);
+  assert.equal(parseReplyAiDailyLimit('0'), 500);
+  assert.equal(parseReplyAiDailyLimit('abc'), 500);
 });

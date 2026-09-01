@@ -263,3 +263,51 @@ export function isWithinFollowUpWindow(timeZone, now = new Date()) {
 export function followUpSpacingMs(random = Math.random) {
   return 90_000 + Math.floor(random() * 150_000);
 }
+
+// ---- 防对话循环（对面也是机器人时不能无限对聊烧 token）----
+
+/** 单会话自动回复频控：滚动 1 小时 / 24 小时的硬上限，任何检测失灵时损失也被它封顶。 */
+export const conversationReplyHourlyCap = 15;
+export const conversationReplyDailyCap = 30;
+/** 我方发出后多快收到回复算「秒回」，以及连续几轮秒回判定对面是机器人。真人不可能连续六轮 20 秒内接话。 */
+export const quickReplyThresholdMs = 20_000;
+export const quickReplyStrikeLimit = 6;
+/** 对方最近几条消息正文完全相同判定复读（简陋 bot 的典型行为）。 */
+export const repeatedInboundLimit = 4;
+/** 触发任一检测后的会话静默时长。 */
+export const loopSilenceMs = 24 * 3_600_000;
+
+/**
+ * 秒回连击计数。round = 我方一次发送 → 对方一次回复；同一次发送后的多条回复只记一击
+ * （靠 quickCountedAtMs 记住「这次发送已经计过」）。慢回复（超过阈值）清零连击。
+ */
+export function updateQuickReplyStrikes(input) {
+  if (input.lastSuccessAtMs === null || input.inboundAtMs <= input.lastSuccessAtMs) {
+    // 我方还没发过 / 时间戳乱序：不计也不清（乱序多为补投）
+    return { quickRounds: input.quickRounds, quickCountedAtMs: input.quickCountedAtMs, tripped: false, changed: false };
+  }
+  const latency = input.inboundAtMs - input.lastSuccessAtMs;
+  if (latency >= quickReplyThresholdMs) {
+    return { quickRounds: 0, quickCountedAtMs: null, tripped: false, changed: input.quickRounds !== 0 || input.quickCountedAtMs !== null };
+  }
+  if (input.quickCountedAtMs === input.lastSuccessAtMs) {
+    // 同一次发送后的第二条秒回，不重复计击
+    return { quickRounds: input.quickRounds, quickCountedAtMs: input.quickCountedAtMs, tripped: input.quickRounds >= quickReplyStrikeLimit, changed: false };
+  }
+  const quickRounds = input.quickRounds + 1;
+  return { quickRounds, quickCountedAtMs: input.lastSuccessAtMs, tripped: quickRounds >= quickReplyStrikeLimit, changed: true };
+}
+
+/** 对方最近 limit 条消息正文完全相同（忽略首尾空白）→ 复读。不足 limit 条不算。 */
+export function hasRepeatedInbound(messages, limit = repeatedInboundLimit) {
+  const inbound = messages.filter((message) => !message.fromMe).slice(-limit);
+  if (inbound.length < limit) return false;
+  const first = (inbound[0].body || '').trim();
+  return first.length > 0 && inbound.every((message) => (message.body || '').trim() === first);
+}
+
+/** 每天（滚动 24 小时）回复 AI 调用上限：REPLY_AI_DAILY_LIMIT 可调，非法值回退默认 500。 */
+export function parseReplyAiDailyLimit(raw) {
+  const value = Number(raw);
+  return Number.isInteger(value) && value >= 1 ? value : 500;
+}

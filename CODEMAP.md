@@ -55,6 +55,8 @@ docker-compose.yml    waha + panel；webhook 走容器内网 http://panel:3001/w
 | `follow_up_rules` | 单行：enabled、steps JSON、daily_cap |
 | `follow_up_states` | 每会话跟进进度：stage / stopped（客户回复 → stage 清零） |
 | `follow_up_sends` | 每次跟进发送日志（24h 频控计数 + 面板「最近跟进」展示；error 先 `scrubIdentifiers` 抹长数字） |
+| `conversation_guard` | 防对话循环：秒回连击计数（quick_rounds / quick_counted_at）+ 静默截止（silenced_until） |
+| `ai_calls` | 每次回复 AI 调用（含跟进生成、含失败尝试）；日预算按滚动 24h 计数，跟进扫描时清 7 天前的 |
 
 所有 `conversation_hash` = HMAC-SHA256(PANEL_ENCRYPTION_KEY, `default:<chatId>`)；换加密密钥会使全部时序/进度状态失联（等于从零开始，不算数据损坏）。
 
@@ -82,12 +84,17 @@ docker-compose.yml    waha + panel；webhook 走容器内网 http://panel:3001/w
 | 跟进频控 | 24h 上限默认 10（≤100）；单轮 ≤5；09:00–22:00（Asia/Shanghai）；条间 90–240s | lib `followUp*` |
 | 跟进扫描 | 启动后 2 分钟首扫，之后每 15 分钟；会话总览取 200 条 | server `followUpSweep*` |
 | 冷启动保护 | 过点 7 天不补发 | lib `followUpFireWindowHours` |
+| 防循环·会话频控 | 单会话滚动 1h ≤15 条、24h ≤30 条 | lib `conversationReply*Cap` |
+| 防循环·秒回判机器人 | <20s 计一击（同次发送多条只记一击），连续 6 击静默 24h | lib `quickReply*` |
+| 防循环·复读 | 对方最近 4 条正文完全相同 → 静默 24h | lib `repeatedInboundLimit` |
+| 回复 AI 日预算 | 滚动 24h 上限默认 500（REPLY_AI_DAILY_LIMIT，compose 传入）；超限只发默认话术 | lib `parseReplyAiDailyLimit` |
 | webhook / 知识文件 / JSON 体积 | 2MB / 1MB / 200KB | server `readBuffer` / `readJson` |
 
 ## 结果码速查（processing_records / reply_jobs / follow_up_sends）
 
 - 回复任务：`QUEUED`(HOT_DELAY/COLD_DELAY/HUMAN_WAIT_DELAY) → `SENT` | `CANCELLED`(DISABLED / OUTSIDE_SCHEDULE / HUMAN_REPLIED / ALREADY_ANSWERED / NO_REPLY_TEXT) | `FAILED`(CONTEXT_READ_FAILED / AI_REQUEST_FAILED / SEND_FAILED / REPLY_JOB_FAILED) | `ABANDONED`(RESTARTED)
-- webhook：`IGNORED_*`（NOT_MESSAGE / SELF / NON_PRIVATE / NON_TEXT / NO_MESSAGE_ID / DUPLICATE / DISABLED / OUTSIDE_SCHEDULE）
+- webhook：`IGNORED_*`（NOT_MESSAGE / SELF / NON_PRIVATE / NON_TEXT / NO_MESSAGE_ID / DUPLICATE / DISABLED / OUTSIDE_SCHEDULE / SILENCED / BOT_SUSPECTED / LOOP_GUARDED）
+- 防循环：`LOOP_GUARD`(BOT_SUSPECTED / REPEATED_INBOUND=静默 24h)；`REPLY_JOB` 的 `AI_BUDGET_EXHAUSTED`（日预算耗尽改发默认话术）；任务取消码新增 `REPEATED_INBOUND`
 - 跟进 run-now 拦截原因：`ALREADY_RUNNING` / `DISABLED` / `NO_STEPS` / `OUTSIDE_WINDOW` / `CAP_REACHED` / `SESSION_NOT_WORKING`
 - 素材：`ASSET_ERROR`（跟发失败不影响正文结果）
 
