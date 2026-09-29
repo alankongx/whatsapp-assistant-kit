@@ -6,17 +6,22 @@ import {
   assetMimeForFilename,
   assetPromptSection,
   defaultWeeklySchedule,
+  exclusionMatches,
   extractAssetMarkers,
   extractWahaMessageId,
   followUpDecision,
   followUpSpacingMs,
+  isLidChatId,
   isPermanentAiError,
   isPrivateChatId,
   isWithinFollowUpWindow,
   isWithinSchedule,
+  normalizeExclusionPhone,
   normalizeFollowUpDailyCap,
   normalizeFollowUpSteps,
   normalizeSchedule,
+  parseExclusionLines,
+  phoneFromChatId,
   replyDelayPlan,
   scrubIdentifiers,
   toSeconds,
@@ -243,4 +248,29 @@ test('REPLY_AI_DAILY_LIMIT 解析：默认 500，非法值回退', () => {
   assert.equal(parseReplyAiDailyLimit('800'), 800);
   assert.equal(parseReplyAiDailyLimit('0'), 500);
   assert.equal(parseReplyAiDailyLimit('abc'), 500);
+});
+
+// ---- 不自动回复的号码（老客户白名单） ----
+
+test('白名单号码规范化：去符号、剥 00 前缀，6–15 位才算', () => {
+  assert.equal(normalizeExclusionPhone('+86 138-0013-8000'), '8613800138000');
+  assert.equal(normalizeExclusionPhone('0086 13800138000'), '8613800138000');
+  assert.equal(normalizeExclusionPhone('12345'), null);
+  assert.equal(normalizeExclusionPhone('1234567890123456'), null);
+});
+
+test('白名单批量文本：备注保留、同批去重、认不出的行回报', () => {
+  const { entries, invalid } = parseExclusionLines('+86 138 0013 8000 张总\n\n+1 415-555-0100, Mike\n8613800138000 重复\n忘了号码');
+  assert.deepEqual(entries, [{ phone: '8613800138000', note: '张总' }, { phone: '14155550100', note: 'Mike' }]);
+  assert.deepEqual(invalid, ['忘了号码']);
+});
+
+test('白名单命中：会话 ID 全等（不分大小写）或号码相同；@lid 换不到号码只比会话 ID', () => {
+  const entries = [{ phone: '8613800138000', chatId: null }, { phone: null, chatId: '123456789012345@lid' }];
+  assert.equal(exclusionMatches(entries, '8613800138000@c.us', phoneFromChatId('8613800138000@c.us')), true);
+  assert.equal(exclusionMatches(entries, '123456789012345@LID', undefined), true);
+  assert.equal(exclusionMatches(entries, '999@lid', '8613800138000'), true);
+  assert.equal(exclusionMatches(entries, '999@lid', undefined), false);
+  assert.equal(isLidChatId('999@lid'), true);
+  assert.equal(phoneFromChatId('999@lid'), undefined);
 });

@@ -14,8 +14,8 @@
 ```
 panel/
   server.mjs   HTTP 服务 + 两套引擎（自动回复 / 自动跟进）+ 素材库 + 数据库 schema 与迁移
-  lib.mjs      纯逻辑：排班、拟人节奏、素材协议、跟进判定、AI 地址与错误分类（不碰库不发请求）
-  index.html   单页面板：会话连接 / 回复设置 / 素材库 / 自动跟进
+  lib.mjs      纯逻辑：排班、拟人节奏、素材协议、跟进判定、AI 地址与错误分类、白名单号码规范化与命中判定（不碰库不发请求）
+  index.html   单页面板：会话连接 / 回复设置 / 不自动回复的号码 / 素材库 / 自动跟进
   app.js       前端逻辑（原生 JS，无框架）；跟进步骤编辑器持有内存态，后台刷新只更新计数不覆盖编辑
   styles.css   单主题样式。注意：列表容器的 grid 轨道一律 minmax(0,1fr)，flex 里的 select 要 min-width:0，
                否则长素材名（120 字）会按 min-content 撑破视口——这个坑修过一次，别退回去
@@ -35,6 +35,7 @@ docker-compose.yml    waha + panel；webhook 走容器内网 http://panel:3001/w
 | 素材库 | CRUD + `sendAsset`（上传→base64 附件；外链→按 send_mode 发链接或发附件）+ `sendAssetWithGuards`（7 天防重发、失败不拖垮正文、记机器人标记） |
 | 真人接管 | `recordBotMessage`（只存哈希）/ `botMessageMatcher`（回看 48h；查询失败返回 null，调用方跳过判定宁可多答）/ `markHumanReply`（只前移） |
 | 自动回复 | `processWebhookEvent`（过滤 + 去重 + 门禁）→ `scheduleReplyJob`（真人接管窗口内改兜底延迟，否则冷热延迟）→ `runReplyJob`（门禁复查 → 读上下文 → 真人查重① → AI/默认文案 → 剥素材标记 → 打字模拟 → 真人查重② → 发送 → 跟发素材 → 记账） |
+| 不自动回复的号码 | 老客户白名单：`isExcludedLocally`（只查本地：会话 ID 或 @c.us 号码，webhook 用，不等 WAHA）/ `isChatExcluded`（完整判定：@lid 会话在名单有手填号码时经 `resolveChatPhone` 去 WAHA `lids/{lid}` 换号码，进程内缓存，**换不到当作不在名单照常回复**；命中回填会话 ID）；`addExclusions`（手填文本 / 从会话导入，导入时 @lid 换号码并发 6、总共最多 20 秒）、`exclusionCandidates`（会话总览最多 1000 个）；路由 `/api/exclusions`（GET / POST）、`/api/exclusions/candidates`、`/api/exclusions/:uuid`（DELETE） |
 | 自动跟进 | `runFollowUpSweep`（互斥；顺路清 7 天前的机器人标记）→ 门禁 `followUpGate` → 会话总览 → 逐会话 `followUpDecision` → `sendFollowUp`（AI 失败回落模板；发送失败返回 aborted 中止本轮）；`/api/follow-up/run-now` 先做门禁预检把拦截原因返回给前端 |
 | 路由 | 静态文件用 `import.meta.dirname`（容器内 /app、本机测试都对）；素材路由 `/api/assets/:uuid(/file)` |
 
@@ -56,6 +57,7 @@ docker-compose.yml    waha + panel；webhook 走容器内网 http://panel:3001/w
 | `follow_up_states` | 每会话跟进进度：stage / stopped（客户回复 → stage 清零） |
 | `follow_up_sends` | 每次跟进发送日志（24h 频控计数 + 面板「最近跟进」展示；error 先 `scrubIdentifiers` 抹长数字） |
 | `conversation_guard` | 防对话循环：秒回连击计数（quick_rounds / quick_counted_at）+ 静默截止（silenced_until） |
+| `reply_exclusions` | 不自动回复的号码（老客户白名单）：`phone` 纯数字 / `chat_id` 会话 ID（含 @lid），至少一个非空、各自唯一；`note` 备注；`source` manual / chats。**面板里唯一明文存号码的表**，只存用户亲手加进来的 |
 | `ai_calls` | 每次回复 AI 调用（含跟进生成、含失败尝试）；日预算按滚动 24h 计数，跟进扫描时清 7 天前的 |
 
 所有 `conversation_hash` = HMAC-SHA256(PANEL_ENCRYPTION_KEY, `default:<chatId>`)；换加密密钥会使全部时序/进度状态失联（等于从零开始，不算数据损坏）。
@@ -67,6 +69,7 @@ docker-compose.yml    waha + panel；webhook 走容器内网 http://panel:3001/w
 - **AI 失败回落默认文案**，`replySource` 仍记 `DEFAULT_REPLY`；没配默认文案才 `FAILED`。
 - **跟进会话资格 = reply_timing_state 有行**（面板成功发过消息的会话）。这是 lead-dashboard「只跟已建线索」在没有线索概念的本机版里的等价物：保证朋友家人的私聊永远不会被跟进。资格行也会由跟进发送本身刷新（markConversationSuccess），使客户随即回复时按热对话节奏接上。
 - **跟进是扫描制不是定时器制**：每轮用 WAHA 会话总览现算该发谁，重启零损失、天然幂等；代价是最长延迟一个扫描周期（15 分钟），对以「天」计的跟进无感。
+- **白名单三道拦截**：webhook 收信（`IGNORED_EXCLUDED_CONTACT`，只查本地）→ 回复任务到点（`EXCLUDED_CONTACT`，这里才为 @lid 去 WAHA 换号码，也拦住排队期间刚加进名单的）→ 跟进扫描逐会话判定（哪怕加名单前已有跟进资格）。真人手动回复不受影响。
 - **素材编号按创建时间升序**，与系统提示词里的列表一致；任务执行中用构建提示词时捕获的同一份列表，中途增删素材不会串位。
 
 ## 数值参数集中表
@@ -88,12 +91,13 @@ docker-compose.yml    waha + panel；webhook 走容器内网 http://panel:3001/w
 | 防循环·秒回判机器人 | <20s 计一击（同次发送多条只记一击），连续 6 击静默 24h | lib `quickReply*` |
 | 防循环·复读 | 对方最近 4 条正文完全相同 → 静默 24h | lib `repeatedInboundLimit` |
 | 回复 AI 日预算 | 滚动 24h 上限默认 500（REPLY_AI_DAILY_LIMIT，compose 传入）；超限只发默认话术 | lib `parseReplyAiDailyLimit` |
+| 不自动回复名单 | 每个面板最多 5000 条；导入候选最多 1000 个会话；@lid→号码缓存换到 24h / 换不到 10 分钟 | lib `exclusionMaxEntries` / server `lidHitTtlMs` 等 |
 | webhook / 知识文件 / JSON 体积 | 2MB / 1MB / 200KB | server `readBuffer` / `readJson` |
 
 ## 结果码速查（processing_records / reply_jobs / follow_up_sends）
 
-- 回复任务：`QUEUED`(HOT_DELAY/COLD_DELAY/HUMAN_WAIT_DELAY) → `SENT` | `CANCELLED`(DISABLED / OUTSIDE_SCHEDULE / HUMAN_REPLIED / ALREADY_ANSWERED / NO_REPLY_TEXT) | `FAILED`(CONTEXT_READ_FAILED / AI_REQUEST_FAILED / SEND_FAILED / REPLY_JOB_FAILED) | `ABANDONED`(RESTARTED)
-- webhook：`IGNORED_*`（NOT_MESSAGE / SELF / NON_PRIVATE / NON_TEXT / NO_MESSAGE_ID / DUPLICATE / DISABLED / OUTSIDE_SCHEDULE / SILENCED / BOT_SUSPECTED / LOOP_GUARDED）
+- 回复任务：`QUEUED`(HOT_DELAY/COLD_DELAY/HUMAN_WAIT_DELAY) → `SENT` | `CANCELLED`(DISABLED / OUTSIDE_SCHEDULE / EXCLUDED_CONTACT / HUMAN_REPLIED / ALREADY_ANSWERED / NO_REPLY_TEXT) | `FAILED`(CONTEXT_READ_FAILED / AI_REQUEST_FAILED / SEND_FAILED / REPLY_JOB_FAILED) | `ABANDONED`(RESTARTED)
+- webhook：`IGNORED_*`（NOT_MESSAGE / SELF / NON_PRIVATE / NON_TEXT / NO_MESSAGE_ID / DUPLICATE / EXCLUDED_CONTACT / DISABLED / OUTSIDE_SCHEDULE / SILENCED / BOT_SUSPECTED / LOOP_GUARDED）
 - 防循环：`LOOP_GUARD`(BOT_SUSPECTED / REPEATED_INBOUND=静默 24h)；`REPLY_JOB` 的 `AI_BUDGET_EXHAUSTED`（日预算耗尽改发默认话术）；任务取消码新增 `REPEATED_INBOUND`
 - 跟进 run-now 拦截原因：`ALREADY_RUNNING` / `DISABLED` / `NO_STEPS` / `OUTSIDE_WINDOW` / `CAP_REACHED` / `SESSION_NOT_WORKING`
 - 素材：`ASSET_ERROR`（跟发失败不影响正文结果）

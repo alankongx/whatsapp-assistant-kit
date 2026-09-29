@@ -230,11 +230,39 @@ legend { padding: 0 6px; font-size: 13px; font-weight: 600; color: var(--muted);
 .recent-sends li .is-error { color: var(--danger); }
 
 /* 响应式 */
+/* 不自动回复的号码（老客户白名单） */
+.exclusion-add { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; align-items: start; }
+.exclusion-add textarea { min-height: 84px; }
+.exclusion-add-actions { display: flex; flex-direction: column; gap: 8px; }
+.exclusion-import { margin-top: 12px; padding: 14px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface); }
+.exclusion-import-head { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.exclusion-import-head input[type=text] { flex: 1 1 180px; min-width: 0; }
+.exclusion-import-head label { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; white-space: nowrap; }
+.exclusion-candidates, .exclusion-list { list-style: none; margin: 0; padding: 0; max-height: 280px; overflow-y: auto; border-top: 1px solid var(--line); }
+.exclusion-candidates li, .exclusion-list li { border-bottom: 1px solid var(--line); }
+.exclusion-candidates label { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 10px; align-items: center; padding: 8px 4px; cursor: pointer; }
+.exclusion-candidates small { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.exclusion-main { display: flex; align-items: baseline; gap: 8px; min-width: 0; overflow: hidden; }
+.exclusion-main strong { font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.exclusion-main em { color: var(--muted); font-style: normal; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.exclusion-import-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 10px; margin-top: 12px; }
+.exclusion-import-actions span { margin-right: auto; color: var(--muted); font-size: 13px; }
+.exclusion-list-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 14px 0 8px; color: var(--muted); font-size: 13px; }
+.exclusion-list-head input { flex: 0 1 240px; min-width: 0; }
+.exclusion-list li { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 10px; align-items: center; padding: 9px 2px; }
+.exclusion-list li.empty-line { grid-template-columns: 1fr; }
+.exclusion-meta { color: var(--muted); font-size: 12px; white-space: nowrap; }
 @media (max-width: 980px) {
   .schedule { grid-template-columns: repeat(4, minmax(0, 1fr)); }
   .asset-add { grid-template-columns: 1fr; }
 }
 @media (max-width: 720px) {
+  .exclusion-add { grid-template-columns: 1fr; }
+  .exclusion-add-actions { flex-direction: row; flex-wrap: wrap; }
+  .exclusion-candidates label { grid-template-columns: auto minmax(0, 1fr); }
+  .exclusion-candidates small { grid-column: 2; }
+  .exclusion-list li { grid-template-columns: minmax(0, 1fr) auto; }
+  .exclusion-meta { grid-column: 1; grid-row: 2; }
   .shell { width: min(100% - 24px, 1120px); padding-top: 22px; }
   .grid { grid-template-columns: 1fr; }
   .field-grid { grid-template-columns: 1fr; }

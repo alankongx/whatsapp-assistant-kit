@@ -197,7 +197,7 @@ Invoke-RestMethod http://127.0.0.1:3001/api/status | ConvertTo-Json -Depth 5
 | 二维码一直「等待会话启动」 | 用户还没点「启动会话」；或会话状态是 `FAILED` → 再点一次启动；仍失败则 `docker compose restart waha`。 |
 | 扫码后状态卡在 `STARTING` | 正常要 10–30 秒；超过 2 分钟就 `docker compose restart waha`。 |
 | 会话 `FAILED` 且反复如此 | 手机端「关联设备」里把旧设备登出；停容器，**清空 `sessions/`**（会丢登录态，需要重新扫码），再启动。 |
-| 收到消息但不回复 | 依次检查：总开关或排班是否开启、是否在时段内、是不是群聊/媒体/自己发的（这些一律忽略）、`docker compose logs panel` 里 `REPLY_JOB` 的结果码（`DISABLED` / `OUTSIDE_SCHEDULE` / `AI_REQUEST_FAILED` / `CONTEXT_READ_FAILED` / `SEND_FAILED`）。`HUMAN_REPLIED` / `ALREADY_ANSWERED` 不是故障：是真人接管检测发现这条已经有人回了，机器人主动收手。 |
+| 收到消息但不回复 | 依次检查：总开关或排班是否开启、是否在时段内、是不是群聊/媒体/自己发的（这些一律忽略）、`docker compose logs panel` 里 `REPLY_JOB` 的结果码（`DISABLED` / `OUTSIDE_SCHEDULE` / `AI_REQUEST_FAILED` / `CONTEXT_READ_FAILED` / `SEND_FAILED`）。`HUMAN_REPLIED` / `ALREADY_ANSWERED` 不是故障：是真人接管检测发现这条已经有人回了，机器人主动收手。 `IGNORED_EXCLUDED_CONTACT` / `EXCLUDED_CONTACT` 也不是故障：对方在「不自动回复的号码」名单里。 |
 | 日志出现 `REJECTED_SIGNATURE` | 启动后改过 `.env` 的 HMAC 密钥但只重启了一个容器。`docker compose up -d --force-recreate`。 |
 | AI 回复失败 `AI_REQUEST_FAILED` | 服务地址要填到 `/v1`（面板会自动补 `/chat/completions`）、模型名拼写、Key 是否有效、服务是否超时（90 秒上限，临时错误自动重试一次）。失败时若填了默认文案会发默认文案兜底。 |
 | 素材没跟着发出去 | 看 `REPLY_JOB` / `FOLLOW_UP` 里的 `ASSET_ERROR`；同一会话同一素材 7 天内只自动发一次（防重发是特性）；确认「给 AI 的说明」写清楚了什么时候发。 |
@@ -212,13 +212,13 @@ Invoke-RestMethod http://127.0.0.1:3001/api/status | ConvertTo-Json -Depth 5
 - WAHA → 面板的 webhook 带 SHA-512 HMAC 签名，签名不对直接拒绝；同一消息 ID 只处理一次。
 - 自动回复只处理**别人发来的私聊文字**；自己发的、群聊、状态、媒体、重复投递一律忽略。
 - 自动跟进只覆盖**面板自动回复过的会话**，且内置频控（24 小时上限、单轮 ≤5 条、09:00–22:00、90–240 秒随机间隔）；客户最后发言的会话绝不主动触达。
-- 日志和数据库不保存号码、配对码、消息正文；时序状态、跟进进度、机器人消息标记全部只存哈希（消息 ID 里内嵌的号码也不落库），存进库的错误信息会先抹掉长数字串。AI 生成回复时读取的最近 50 条对话只在后端内存中使用。素材文件是用户自己上传的资料，存本机 SQLite。
+- 日志和数据库不保存号码、配对码、消息正文（唯一例外：用户亲手加进「不自动回复的号码」名单的号码与备注，明文存本机 SQLite，移出即删除）；时序状态、跟进进度、机器人消息标记全部只存哈希（消息 ID 里内嵌的号码也不落库），存进库的错误信息会先抹掉长数字串。AI 生成回复时读取的最近 50 条对话只在后端内存中使用。素材文件是用户自己上传的资料，存本机 SQLite。
 - 所有端口只绑定 `127.0.0.1`。
 
 ---
 
 ## 7. 版本与来源
 
-- WAHA：<https://github.com/devlikeapro/waha>（Core 免费版，WEBJS 引擎），本套件锁定 `2026.8.1`，已验证面板依赖的接口（webhook HMAC 头、`presence`、`chats/{id}/messages`、`chats/overview`、`sendText`、`sendFile`（2026.6.1 起免费）、`auth/request-code`）。不要随意改成 `latest`，大版本变化可能影响面板。
+- WAHA：<https://github.com/devlikeapro/waha>（Core 免费版，WEBJS 引擎），本套件锁定 `2026.8.1`，已验证面板依赖的接口（webhook HMAC 头、`presence`、`chats/{id}/messages`、`chats/overview`、`sendText`、`sendFile`（2026.6.1 起免费）、`auth/request-code`）。「不自动回复的号码」给隐藏号码（@lid）联系人换真实号码用 `lids/{lid}`：换不到时自动退化为只按会话 ID 匹配（从现有会话导入的照样生效），不影响其它功能。不要随意改成 `latest`，大版本变化可能影响面板。
 - 面板：本仓库 `panel/`，Node 22 原生（`node:sqlite`），无第三方依赖。纯逻辑在 `panel/lib.mjs`，在仓库根目录跑 `node --test` 即可测试。
 - 变更记录见 [CHANGELOG.md](CHANGELOG.md)；模块与数据表地图见 [CODEMAP.md](CODEMAP.md)。

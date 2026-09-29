@@ -14,6 +14,9 @@ import {
   conversationReplyDailyCap,
   conversationReplyHourlyCap,
   defaultWeeklySchedule,
+  exclusionMatches,
+  exclusionMaxEntries,
+  exclusionNoteMax,
   extractAssetMarkers,
   extractWahaMessageId,
   followUpDailyCapDefault,
@@ -21,6 +24,7 @@ import {
   followUpMaxPerSweep,
   followUpSpacingMs,
   hasRepeatedInbound,
+  isLidChatId,
   isPermanentAiError,
   isPrivateChatId,
   isWithinFollowUpWindow,
@@ -29,7 +33,9 @@ import {
   normalizeFollowUpDailyCap,
   normalizeFollowUpSteps,
   normalizeSchedule,
+  parseExclusionLines,
   parseReplyAiDailyLimit,
+  phoneFromChatId,
   randomInteger,
   replyDelayPlan,
   scrubIdentifiers,
@@ -198,6 +204,18 @@ database.exec(`
     created_at TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS ai_calls_created ON ai_calls (created_at);
+  -- 不自动回复的号码（老客户白名单）：这是面板里唯一明文存号码的地方，只存你亲手加进来的
+  CREATE TABLE IF NOT EXISTS reply_exclusions (
+    id TEXT PRIMARY KEY,
+    phone TEXT,
+    chat_id TEXT,
+    note TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'manual',
+    created_at TEXT NOT NULL,
+    CHECK (phone IS NOT NULL OR chat_id IS NOT NULL)
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS reply_exclusions_phone ON reply_exclusions (phone) WHERE phone IS NOT NULL;
+  CREATE UNIQUE INDEX IF NOT EXISTS reply_exclusions_chat ON reply_exclusions (chat_id) WHERE chat_id IS NOT NULL;
 `);
 database.prepare("UPDATE reply_jobs SET status = 'ABANDONED', failure_code = 'RESTARTED', completed_at = ? WHERE status IN ('QUEUED', 'RUNNING')")
   .run(new Date().toISOString());
@@ -427,11 +445,24 @@ async function sendFile(sessionName, chatId, file, caption) {
   return response.json().catch(() => ({}));
 }
 
-async function chatsOverview(sessionName, limit = 200) {
-  const response = await waha(`/api/${encodeURIComponent(sessionName)}/chats/overview?limit=${limit}&offset=0`, { timeoutMs: 60_000 });
+async function chatsOverview(sessionName, limit = 200, offset = 0) {
+  const response = await waha(`/api/${encodeURIComponent(sessionName)}/chats/overview?limit=${limit}&offset=${offset}`, { timeoutMs: 60_000 });
   if (!response.ok) throw new Error(`OVERVIEW_FAILED: ${await readError(response)}`);
   const chats = await response.json();
   return Array.isArray(chats) ? chats : [];
+}
+
+/** @lid 隐藏号码换手机号；换不到返回 undefined，不抛错。 */
+async function phoneForLid(sessionName, lid) {
+  try {
+    const response = await waha(`/api/${encodeURIComponent(sessionName)}/lids/${encodeURIComponent(lid)}`, { timeoutMs: 15_000 });
+    if (!response.ok) return undefined;
+    const result = await response.json();
+    const digits = typeof result?.pn === 'string' ? result.pn.replace(/@.*$/, '').replace(/\D/g, '') : '';
+    return digits.length >= 6 ? digits : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** 过滤出可用文字消息并按时间排好序；媒体、空正文都不要。 */
@@ -734,12 +765,147 @@ async function readConversationMessages(sessionName, chatId, incomingMessage) {
   return usable;
 }
 
+// ---- 不自动回复的号码（老客户白名单） ----
+// 名单上的会话：webhook 收信即忽略（IGNORED_EXCLUDED_CONTACT）、回复任务到点再查一次（EXCLUDED_CONTACT）、
+// 自动跟进跳过。@lid 隐藏号码会话先按会话 ID 比；名单里有手填号码时才去 WAHA 换号码（带缓存），
+// 换不到当作不在名单、照常回复——宁可不漏新询盘。webhook 那一道只做本地查询，不等 WAHA。
+
+const lidPhoneCache = new Map();
+const lidHitTtlMs = 24 * 3_600_000;
+const lidMissTtlMs = 10 * 60_000;
+const exclusionImportResolveBudgetMs = 20_000;
+const exclusionImportConcurrency = 6;
+const exclusionCandidatePages = 10;
+
+async function resolveChatPhone(sessionName, chatId) {
+  const direct = phoneFromChatId(chatId);
+  if (direct || !isLidChatId(chatId)) return direct;
+  const key = `${sessionName}|${chatId.toLowerCase()}`;
+  const cached = lidPhoneCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) return cached.phone;
+  const phone = await phoneForLid(sessionName, chatId.replace(/@lid$/i, ''));
+  if (lidPhoneCache.size >= 5_000) lidPhoneCache.delete(lidPhoneCache.keys().next().value);
+  lidPhoneCache.set(key, { phone, expiresAt: Date.now() + (phone ? lidHitTtlMs : lidMissTtlMs) });
+  return phone;
+}
+
+function exclusionKeys() {
+  return database.prepare('SELECT phone, chat_id AS chatId FROM reply_exclusions').all();
+}
+
+/** 只查本地：会话 ID 或 @c.us 号码命中（webhook 用，不等 WAHA）。 */
+function isExcludedLocally(chatId) {
+  const direct = phoneFromChatId(chatId);
+  return Boolean(database.prepare('SELECT id FROM reply_exclusions WHERE chat_id = ? OR (? IS NOT NULL AND phone = ?) LIMIT 1')
+    .get(String(chatId).toLowerCase(), direct ?? null, direct ?? null));
+}
+
+/** 完整判定：本地没命中的 @lid 会话，名单里有手填号码时去 WAHA 换号码再比；命中就把会话 ID 回填。 */
+async function isChatExcluded(sessionName, chatId) {
+  if (isExcludedLocally(chatId)) return true;
+  if (!isLidChatId(chatId)) return false;
+  if (!database.prepare('SELECT id FROM reply_exclusions WHERE chat_id IS NULL LIMIT 1').get()) return false;
+  const phone = await resolveChatPhone(sessionName, chatId);
+  if (!phone) return false;
+  const hit = database.prepare('SELECT id, chat_id AS chatId FROM reply_exclusions WHERE phone = ?').get(phone);
+  if (!hit) return false;
+  if (!hit.chatId) {
+    try { database.prepare('UPDATE reply_exclusions SET chat_id = ? WHERE id = ?').run(chatId.toLowerCase(), hit.id); } catch { /* 同一会话 ID 已被别的条目占用，不影响判定 */ }
+  }
+  return true;
+}
+
+function exclusionList() {
+  return database.prepare('SELECT id, phone, chat_id AS chatId, note, source, created_at AS createdAt FROM reply_exclusions ORDER BY created_at DESC').all();
+}
+
+async function resolvePhonesWithBudget(sessionName, chatIds) {
+  const phones = new Map();
+  const deadline = Date.now() + exclusionImportResolveBudgetMs;
+  const queue = chatIds.filter((chatId) => isLidChatId(chatId));
+  const worker = async () => {
+    for (let chatId = queue.shift(); chatId !== undefined && Date.now() < deadline; chatId = queue.shift()) {
+      const phone = await resolveChatPhone(sessionName, chatId);
+      if (phone) phones.set(chatId, phone);
+    }
+  };
+  await Promise.all(Array.from({ length: exclusionImportConcurrency }, worker));
+  return phones;
+}
+
+/** 追加名单：{ text } 手填号码，或 { chats: [{ chatId, note }] } 从现有会话导入。已在名单的静默跳过。 */
+async function addExclusions(body) {
+  let rows = [];
+  let invalid = [];
+  if (typeof body?.text === 'string') {
+    const parsed = parseExclusionLines(body.text.slice(0, 200_000));
+    invalid = parsed.invalid;
+    rows = parsed.entries.map((entry) => ({ phone: entry.phone, chatId: null, note: entry.note, source: 'manual' }));
+  } else if (Array.isArray(body?.chats)) {
+    const seen = new Set();
+    const chats = body.chats.slice(0, exclusionMaxEntries)
+      .map((chat) => ({ chatId: String(chat?.chatId ?? '').toLowerCase().slice(0, 120), note: text(chat?.note ?? '', exclusionNoteMax).trim() }))
+      .filter((chat) => isPrivateChatId(chat.chatId) && !seen.has(chat.chatId) && seen.add(chat.chatId));
+    const session = chats.some((chat) => isLidChatId(chat.chatId)) ? (await sessionStatus().catch(() => null))?.current : null;
+    const lidPhones = session ? await resolvePhonesWithBudget(session.name, chats.map((chat) => chat.chatId)).catch(() => new Map()) : new Map();
+    // @lid 换出来的号码已在名单里（手填过，或同批的 @c.us 会话）：只记会话 ID，别让号码唯一索引吞掉整行
+    const seenPhones = new Set(exclusionKeys().map((entry) => entry.phone).filter(Boolean));
+    for (const chat of chats) { const direct = phoneFromChatId(chat.chatId); if (direct) seenPhones.add(direct); }
+    rows = chats.map((chat) => {
+      const direct = phoneFromChatId(chat.chatId);
+      if (direct) return { phone: direct, chatId: chat.chatId, note: chat.note, source: 'chats' };
+      const resolved = lidPhones.get(chat.chatId);
+      const keepPhone = resolved !== undefined && !seenPhones.has(resolved);
+      if (resolved) seenPhones.add(resolved);
+      return { phone: keepPhone ? resolved : null, chatId: chat.chatId, note: chat.note, source: 'chats' };
+    });
+  } else {
+    throw new Error('没有可添加的号码');
+  }
+  const room = Math.max(0, exclusionMaxEntries - database.prepare('SELECT COUNT(*) AS total FROM reply_exclusions').get().total);
+  const accepted = rows.slice(0, room);
+  const insert = database.prepare('INSERT OR IGNORE INTO reply_exclusions (id, phone, chat_id, note, source, created_at) VALUES (?, ?, ?, ?, ?, ?)');
+  let added = 0;
+  const now = new Date().toISOString();
+  for (const row of accepted) added += Number(insert.run(randomUUID(), row.phone, row.chatId, row.note, row.source, now).changes);
+  return { added, duplicates: accepted.length - added, invalid, overLimit: rows.length - accepted.length };
+}
+
+/** 一键导入的候选：现有私聊（最多 1000 个，最近活跃在前），只列联系人与最后活跃时间，标出已在名单的。 */
+async function exclusionCandidates() {
+  const session = (await sessionStatus())?.current;
+  if (!session || session.status !== 'WORKING') throw new Error('WhatsApp 会话未连接，读不到现有会话');
+  const entries = exclusionKeys();
+  const candidates = [];
+  for (let page = 0; page < exclusionCandidatePages; page += 1) {
+    const chats = await chatsOverview(session.name, 100, page * 100);
+    for (const chat of chats) {
+      if (!isPrivateChatId(chat?.id)) continue;
+      const phone = phoneFromChatId(chat.id) ?? null;
+      candidates.push({
+        chatId: chat.id,
+        name: typeof chat.name === 'string' && chat.name.trim() && chat.name !== chat.id ? chat.name.trim().slice(0, exclusionNoteMax) : null,
+        phone,
+        lastAt: toSeconds(chat.lastMessage?.timestamp),
+        excluded: exclusionMatches(entries, chat.id, phone ?? undefined),
+      });
+    }
+    if (chats.length < 100) break;
+  }
+  return candidates.sort((left, right) => right.lastAt - left.lastAt);
+}
+
 async function runReplyJob(job) {
   pendingReplyJobs.delete(job.jobId);
   database.prepare('UPDATE reply_jobs SET status = ? WHERE job_id = ?').run('RUNNING', job.jobId);
   const settings = getSettings();
   if (!settings.globalAutoReplyEnabled && !settings.autoReplyEnabled) return updateReplyJob(job.jobId, 'CANCELLED', { failureCode: 'DISABLED' });
   if (!settings.globalAutoReplyEnabled && !isWithinSchedule(settings.weeklySchedule, settings.timezone)) return updateReplyJob(job.jobId, 'CANCELLED', { failureCode: 'OUTSIDE_SCHEDULE' });
+  // 等待期间号码可能刚被加进白名单；@lid 会话在这里才去 WAHA 换号码比对
+  if (await isChatExcluded(job.sessionName, job.chatId).catch(() => false)) {
+    recordProcessing('REPLY_JOB', 'EXCLUDED_CONTACT', { detail: 'Contact is on the no-auto-reply list.' });
+    return updateReplyJob(job.jobId, 'CANCELLED', { failureCode: 'EXCLUDED_CONTACT' });
+  }
 
   // 日预算保险丝：滚动 24 小时 AI 调用达到上限后不再调 AI，改发默认话术
   let useAi = aiConfigured(settings);
@@ -888,6 +1054,7 @@ async function processWebhookEvent(event, { dryRun = false } = {}) {
   if (!messageId) return ignored('IGNORED_NO_MESSAGE_ID', 'Message events without an identifier are ignored for safe de-duplication.');
 
   if (!claimDedupe(anonymousHash(`${sessionName}:${messageId}`), null, null)) return ignored('IGNORED_DUPLICATE', 'Duplicate webhook delivery ignored.');
+  if (isExcludedLocally(payload.from)) return ignored('IGNORED_EXCLUDED_CONTACT', 'Contact is on the no-auto-reply list (old customer).');
   const settings = getSettings();
   if (!settings.globalAutoReplyEnabled && !settings.autoReplyEnabled) return ignored('IGNORED_DISABLED', 'Auto-reply switches are off.');
   if (!settings.globalAutoReplyEnabled && !isWithinSchedule(settings.weeklySchedule, settings.timezone)) return ignored('IGNORED_OUTSIDE_SCHEDULE', `Outside configured ${settings.timezone} schedule.`);
@@ -1067,7 +1234,8 @@ async function runFollowUpSweep() {
         database.prepare('UPDATE follow_up_states SET stage = 0, updated_at = ? WHERE conversation_hash = ?').run(new Date().toISOString(), hash);
         continue;
       }
-      if (decision.action === 'send') due.push({ chatId: chat.id, hash, stepIndex: decision.stepIndex, step: decision.step });
+      // 白名单（老客户）永远不跟进：哪怕加进名单之前机器人回过
+      if (decision.action === 'send' && !(await isChatExcluded(session.name, chat.id).catch(() => false))) due.push({ chatId: chat.id, hash, stepIndex: decision.stepIndex, step: decision.step });
     }
 
     for (const [position, item] of due.entries()) {
@@ -1264,6 +1432,32 @@ const server = http.createServer(async (req, res) => {
     }
 
     // ---- 自动跟进 ----
+
+    if (req.method === 'GET' && url.pathname === '/api/exclusions') return json(res, 200, { exclusions: exclusionList() });
+    if (req.method === 'GET' && url.pathname === '/api/exclusions/candidates') {
+      try {
+        return json(res, 200, { candidates: await exclusionCandidates() });
+      } catch (candidateError) {
+        return json(res, 409, { error: candidateError instanceof Error ? candidateError.message : '读取现有会话失败' });
+      }
+    }
+    if (req.method === 'POST' && url.pathname === '/api/exclusions') {
+      let result;
+      try {
+        result = await addExclusions(await readJson(req));
+      } catch (addError) {
+        return json(res, 400, { error: addError instanceof Error ? addError.message : '添加失败' });
+      }
+      recordProcessing('EXCLUSIONS', 'ADDED', { detail: `added ${result.added}` });
+      return json(res, 200, { result, exclusions: exclusionList() });
+    }
+    const exclusionMatch = url.pathname.match(/^\/api\/exclusions\/([0-9a-f-]{36})$/i);
+    if (req.method === 'DELETE' && exclusionMatch) {
+      const removed = database.prepare('DELETE FROM reply_exclusions WHERE id = ?').run(exclusionMatch[1]);
+      if (!removed.changes) return json(res, 404, { error: '这条记录已不存在' });
+      recordProcessing('EXCLUSIONS', 'REMOVED', { detail: 'removed 1' });
+      return json(res, 200, { exclusions: exclusionList() });
+    }
 
     if (req.method === 'GET' && url.pathname === '/api/follow-up') return json(res, 200, followUpView());
 

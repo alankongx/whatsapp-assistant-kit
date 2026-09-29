@@ -133,6 +133,41 @@
         </form>
       </section>
 
+      <section class="memory-panel" aria-labelledby="exclusions-title">
+        <div class="memory-title">
+          <div><p class="label">老客户</p><h2 id="exclusions-title">不自动回复的号码</h2></div>
+          <span class="db-state" id="exclusions-count">名单 0 个</span>
+        </div>
+        <p class="memory-intro">老客户也在这个号上和你聊天、不想让他们发现是 AI 在回？把号码加进名单：名单上的号码发来消息<strong>不自动回复、不自动跟进</strong>，你自己手动回复不受影响。增删即时生效，不用点「保存设置」。WhatsApp 隐藏号码的联系人会先换出号码再比对，换不到时照常回复（宁可不漏新询盘）。</p>
+        <div class="exclusion-add">
+          <textarea id="exclusion-text" rows="3" aria-label="要加入名单的号码" placeholder="一行一个号码（带国家区号），号码后可加备注，例如：&#10;+86 138 0013 8000 张总&#10;+1 415 555 0100 Mike"></textarea>
+          <div class="exclusion-add-actions">
+            <button id="exclusion-add" class="button secondary" type="button">添加号码</button>
+            <button id="exclusion-import-open" class="button secondary" type="button" title="列出这个号现有的全部私聊，勾选后一次加入名单">从现有会话导入…</button>
+          </div>
+        </div>
+        <p class="inline-status" id="exclusions-status" role="status"></p>
+        <div class="exclusion-import" id="exclusion-import" hidden>
+          <div class="exclusion-import-head">
+            <strong>勾选老客户会话</strong>
+            <input id="exclusion-candidate-filter" type="text" autocomplete="off" placeholder="搜名字或号码" aria-label="搜索会话" />
+            <label><input id="exclusion-pick-all" type="checkbox" /> 全选</label>
+          </div>
+          <p class="service-note">已默认勾选全部现有会话（用这个功能之前就在聊的基本都是老客户）。请把最近刚来的新询盘取消勾选，他们应该继续由自动回复接待。</p>
+          <ul class="exclusion-candidates" id="exclusion-candidates"></ul>
+          <div class="exclusion-import-actions">
+            <span id="exclusion-picked">已选 0 个</span>
+            <button id="exclusion-import-cancel" class="button secondary" type="button">取消</button>
+            <button id="exclusion-import-submit" class="button primary" type="button">加入名单</button>
+          </div>
+        </div>
+        <div class="exclusion-list-head">
+          <span id="exclusion-total">名单是空的：所有私聊都会按设置自动回复。</span>
+          <input id="exclusion-filter" type="text" autocomplete="off" placeholder="搜号码或备注" aria-label="搜索名单" hidden />
+        </div>
+        <ul class="exclusion-list" id="exclusion-list"></ul>
+      </section>
+
       <section class="memory-panel" aria-labelledby="assets-title">
         <div class="memory-title">
           <div><p class="label">素材</p><h2 id="assets-title">素材库</h2></div>
@@ -199,7 +234,7 @@
         </div>
       </section>
 
-      <aside class="notice"><span aria-hidden="true">🔒</span><p>WAHA API Key 从不进入浏览器。AI Key 仅在你保存时由本机密码框提交一次，之后加密保存在 SQLite、不会回显、不会写入日志或导出；调用 AI 仅由后端完成。消息记录、号码不落库：会话与消息一律以哈希记录。</p></aside>
+      <aside class="notice"><span aria-hidden="true">🔒</span><p>WAHA API Key 从不进入浏览器。AI Key 仅在你保存时由本机密码框提交一次，之后加密保存在 SQLite、不会回显、不会写入日志或导出；调用 AI 仅由后端完成。消息记录、号码不落库：会话与消息一律以哈希记录——唯一的例外是你亲手加进「不自动回复的号码」名单的号码，明文存在本机 SQLite，移出名单即删除。</p></aside>
       <pre class="error" id="error" hidden></pre>
     </main>
     <script src="/app.js"></script>

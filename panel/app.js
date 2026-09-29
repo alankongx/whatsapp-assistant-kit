@@ -327,6 +327,118 @@ $('global-auto-reply').onchange = async () => {
     $('global-auto-reply').disabled = false;
   }
 };
+// ---- 不自动回复的号码（老客户白名单）：增删即时生效，提示显示在本区块 ----
+let exclusionsCache = [];
+let exclusionCandidates = null;
+const exclusionPicked = new Set();
+function exclusionLabel(entry) { return entry.phone ? `+${entry.phone}` : '隐藏号码联系人'; }
+function describeExclusionAdd(result) {
+  const parts = [`已加入 ${result.added} 个`];
+  if (result.duplicates) parts.push(`${result.duplicates} 个本来就在名单里`);
+  if (result.overLimit) parts.push(`${result.overLimit} 个超出 5000 条上限未加入`);
+  if (result.invalid.length) parts.push(`${result.invalid.length} 行认不出号码：${result.invalid.slice(0, 3).join('、')}${result.invalid.length > 3 ? '…' : ''}`);
+  return `${parts.join('；')}。`;
+}
+function renderExclusions(list) {
+  exclusionsCache = list;
+  $('exclusions-count').textContent = `名单 ${list.length} 个`;
+  $('exclusion-total').textContent = list.length ? `名单共 ${list.length} 个` : '名单是空的：所有私聊都会按设置自动回复。';
+  $('exclusion-filter').hidden = list.length <= 8;
+  const keyword = $('exclusion-filter').value.trim().toLowerCase();
+  const visible = keyword ? list.filter((entry) => `${entry.phone ?? ''} ${entry.note}`.toLowerCase().includes(keyword)) : list;
+  $('exclusion-list').innerHTML = visible.length ? visible.map((entry) => `<li>
+    <span class="exclusion-main"><strong>${escapeHtml(exclusionLabel(entry))}</strong>${entry.note ? `<em>${escapeHtml(entry.note)}</em>` : ''}</span>
+    <span class="exclusion-meta">${entry.source === 'chats' ? '会话导入' : '手填'} · ${escapeHtml(formatTime(entry.createdAt))}</span>
+    <button class="document-delete" type="button" data-exclusion-delete="${entry.id}" aria-label="移出 ${escapeHtml(exclusionLabel(entry))}">移出</button>
+  </li>`).join('') : (list.length ? '<li class="empty-line">没有匹配的号码。</li>' : '');
+  document.querySelectorAll('[data-exclusion-delete]').forEach((button) => {
+    button.onclick = async () => {
+      const entry = exclusionsCache.find((item) => item.id === button.dataset.exclusionDelete);
+      const name = entry ? (entry.phone ? `+${entry.phone}` : entry.note || '这个联系人') : '这个联系人';
+      if (!confirm(`把 ${name} 移出名单？之后他发来的消息会恢复自动回复。`)) return;
+      try {
+        renderExclusions((await request(`/api/exclusions/${button.dataset.exclusionDelete}`, { method: 'DELETE' })).exclusions);
+        setStatus('exclusions-status', `已移出 ${name}。`);
+      } catch (e) { setStatus('exclusions-status', e.message, true); }
+    };
+  });
+}
+async function loadExclusions() { try { renderExclusions((await request('/api/exclusions')).exclusions); } catch (e) { setStatus('exclusions-status', e.message, true); } }
+async function addExclusionText() {
+  const value = $('exclusion-text').value;
+  if (!value.trim()) return setStatus('exclusions-status', '先填号码：一行一个，带国家区号。', true);
+  $('exclusion-add').disabled = true;
+  try {
+    const data = await request('/api/exclusions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: value }) });
+    renderExclusions(data.exclusions);
+    setStatus('exclusions-status', describeExclusionAdd(data.result), data.result.invalid.length > 0);
+    if (!data.result.invalid.length) $('exclusion-text').value = '';
+  } catch (e) { setStatus('exclusions-status', e.message, true); }
+  finally { $('exclusion-add').disabled = false; }
+}
+function visibleCandidates() {
+  const keyword = $('exclusion-candidate-filter').value.trim().toLowerCase();
+  return keyword ? exclusionCandidates.filter((item) => `${item.name ?? ''} ${item.phone ?? ''}`.toLowerCase().includes(keyword)) : exclusionCandidates;
+}
+function renderCandidates() {
+  const visible = visibleCandidates();
+  const selectable = visible.filter((item) => !item.excluded);
+  $('exclusion-candidates').innerHTML = visible.length ? visible.map((item) => `<li><label>
+    <input type="checkbox" data-candidate="${escapeHtml(item.chatId)}" ${item.excluded || exclusionPicked.has(item.chatId) ? 'checked' : ''} ${item.excluded ? 'disabled' : ''} />
+    <span class="exclusion-main"><strong>${escapeHtml(item.name || (item.phone ? `+${item.phone}` : '隐藏号码联系人'))}</strong>${item.name && item.phone ? `<em>+${escapeHtml(item.phone)}</em>` : ''}</span>
+    <small>${item.excluded ? '已在名单' : `最后联系 ${escapeHtml(item.lastAt ? new Date(item.lastAt * 1000).toLocaleDateString('zh-CN') : '—')}`}</small>
+  </label></li>`).join('') : `<li class="empty-line">${exclusionCandidates.length ? '没有匹配的会话。' : '这个号还没有私聊会话。'}</li>`;
+  $('exclusion-pick-all').checked = selectable.length > 0 && selectable.every((item) => exclusionPicked.has(item.chatId));
+  $('exclusion-pick-all').disabled = !selectable.length;
+  $('exclusion-picked').textContent = `已选 ${exclusionPicked.size} 个`;
+  $('exclusion-import-submit').textContent = `加入名单（${exclusionPicked.size}）`;
+  $('exclusion-import-submit').disabled = !exclusionPicked.size;
+  document.querySelectorAll('[data-candidate]').forEach((box) => {
+    box.onchange = () => {
+      if (box.checked) exclusionPicked.add(box.dataset.candidate); else exclusionPicked.delete(box.dataset.candidate);
+      renderCandidates();
+    };
+  });
+}
+async function openExclusionImport() {
+  $('exclusion-import-open').disabled = true;
+  setStatus('exclusions-status', '正在读取这个号的现有会话…');
+  try {
+    exclusionCandidates = (await request('/api/exclusions/candidates')).candidates;
+    exclusionPicked.clear();
+    // 默认全选还不在名单里的：用户只需要取消勾选最近刚来的新询盘
+    for (const item of exclusionCandidates) if (!item.excluded) exclusionPicked.add(item.chatId);
+    $('exclusion-candidate-filter').value = '';
+    $('exclusion-import').hidden = false;
+    renderCandidates();
+    setStatus('exclusions-status', '');
+  } catch (e) { setStatus('exclusions-status', e.message, true); }
+  finally { $('exclusion-import-open').disabled = false; }
+}
+async function submitExclusionImport() {
+  const chats = exclusionCandidates.filter((item) => exclusionPicked.has(item.chatId)).map((item) => ({ chatId: item.chatId, note: item.name ?? '' }));
+  if (!chats.length) return;
+  $('exclusion-import-submit').disabled = true;
+  setStatus('exclusions-status', `正在导入 ${chats.length} 个会话…隐藏号码的联系人要逐个换号码，最多等半分钟。`);
+  try {
+    const data = await request('/api/exclusions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ chats }) });
+    renderExclusions(data.exclusions);
+    $('exclusion-import').hidden = true;
+    exclusionCandidates = null;
+    setStatus('exclusions-status', describeExclusionAdd(data.result));
+  } catch (e) { setStatus('exclusions-status', e.message, true); $('exclusion-import-submit').disabled = false; }
+}
+$('exclusion-add').onclick = addExclusionText;
+$('exclusion-import-open').onclick = openExclusionImport;
+$('exclusion-import-cancel').onclick = () => { $('exclusion-import').hidden = true; exclusionCandidates = null; };
+$('exclusion-import-submit').onclick = submitExclusionImport;
+$('exclusion-candidate-filter').oninput = () => renderCandidates();
+$('exclusion-pick-all').onchange = () => {
+  for (const item of visibleCandidates()) if (!item.excluded) { if ($('exclusion-pick-all').checked) exclusionPicked.add(item.chatId); else exclusionPicked.delete(item.chatId); }
+  renderCandidates();
+};
+$('exclusion-filter').oninput = () => renderExclusions(exclusionsCache);
+
 $('settings-form').onsubmit = async (event) => {
   event.preventDefault();
   try {
@@ -359,7 +471,7 @@ $('follow-up-add-step').onclick = () => {
 $('follow-up-save').onclick = saveFollowUp;
 $('follow-up-run-now').onclick = runFollowUpNow;
 
-load(); loadSettings(); loadAssets().then(() => loadFollowUp());
+load(); loadSettings(); loadExclusions(); loadAssets().then(() => loadFollowUp());
 setInterval(load, 8000);
 // 只刷新计数与最近发送，不动正在编辑的步骤
 setInterval(() => loadFollowUp({ keepEditor: true }), 60_000);

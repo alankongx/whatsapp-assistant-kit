@@ -311,3 +311,52 @@ export function parseReplyAiDailyLimit(raw) {
   const value = Number(raw);
   return Number.isInteger(value) && value >= 1 ? value : 500;
 }
+
+// ---- 不自动回复的号码（老客户白名单） ----
+// 老客户也在这个号上和你聊天，被发现是 AI 在回会很难收场：名单上的会话不自动回复、不自动跟进，你手动回复不受影响。
+
+export const exclusionMaxEntries = 5000;
+export const exclusionNoteMax = 120;
+
+export function isLidChatId(chatId) {
+  return typeof chatId === 'string' && /@lid$/i.test(chatId);
+}
+
+/** 号码形态的会话 ID（@c.us）直接取数字；@lid 隐藏号码返回 undefined，由调用方去 WAHA 换。 */
+export function phoneFromChatId(chatId) {
+  if (typeof chatId !== 'string' || !/@c\.us$/i.test(chatId)) return undefined;
+  const digits = chatId.replace(/@c\.us$/i, '').replace(/\D/g, '');
+  return digits.length >= 6 ? digits : undefined;
+}
+
+/** 号码规范化成纯数字（含国家码）：去掉空格、横线、括号、+ 号，00 国际前缀剥掉；6–15 位才算号码。 */
+export function normalizeExclusionPhone(input) {
+  let digits = String(input ?? '').replace(/\D/g, '');
+  if (digits.startsWith('00')) digits = digits.slice(2);
+  return digits.length >= 6 && digits.length <= 15 ? digits : null;
+}
+
+/** 批量粘贴：一行一个号码，号码后可跟备注（空格、逗号、Tab 隔开都行）；认不出号码的行原样回报。 */
+export function parseExclusionLines(text) {
+  const entries = [];
+  const invalid = [];
+  const seen = new Set();
+  for (const raw of String(text ?? '').split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    const match = /^\+?[\d\s\-().]+/.exec(line);
+    const phone = match ? normalizeExclusionPhone(match[0]) : null;
+    if (!phone) { invalid.push(line.slice(0, 60)); continue; }
+    if (seen.has(phone)) continue;
+    seen.add(phone);
+    const note = line.slice(match[0].length).replace(/^[\s,，;；\t|]+/, '').trim().slice(0, exclusionNoteMax);
+    entries.push({ phone, note });
+  }
+  return { entries, invalid };
+}
+
+/** 命中判定：会话 ID 全等（不分大小写），或号码相同。phone 为 undefined 时只比会话 ID。 */
+export function exclusionMatches(entries, chatId, phone) {
+  const lowered = String(chatId).toLowerCase();
+  return entries.some((entry) => (entry.chatId != null && entry.chatId.toLowerCase() === lowered) || (phone !== undefined && entry.phone === phone));
+}
