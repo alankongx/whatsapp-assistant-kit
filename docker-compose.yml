@@ -41,6 +41,8 @@ services:
       PANEL_ENCRYPTION_KEY: ${PANEL_ENCRYPTION_KEY}
       # 每天（滚动 24 小时）回复 AI 调用上限：对面也是机器人时无限对聊烧 token 的最后保险丝
       REPLY_AI_DAILY_LIMIT: ${REPLY_AI_DAILY_LIMIT:-500}
+      # 自动跟进发送节奏（v1.4.0）：填 off 回到旧节奏（09:00 整开始、滚动 24 小时、每轮 5 条），不填 = 新节奏
+      WA_FOLLOWUP_PACING: ${WA_FOLLOWUP_PACING:-}
       WAHA_WEBHOOK_HMAC_KEY: ${WAHA_WEBHOOK_HMAC_KEY}
       WAHA_BASE_URL: http://waha:3000
       DATABASE_PATH: /data/waha-panel.sqlite

@@ -36,7 +36,7 @@ docker-compose.yml    waha + panel；webhook 走容器内网 http://panel:3001/w
 | 真人接管 | `recordBotMessage`（只存哈希）/ `botMessageMatcher`（回看 48h；查询失败返回 null，调用方跳过判定宁可多答）/ `markHumanReply`（只前移） |
 | 自动回复 | `processWebhookEvent`（过滤 + 去重 + 门禁）→ `scheduleReplyJob`（真人接管窗口内改兜底延迟，否则冷热延迟）→ `runReplyJob`（门禁复查 → 读上下文 → 真人查重① → AI/默认文案 → 剥素材标记 → 打字模拟 → 真人查重② → 发送 → 跟发素材 → 记账） |
 | 不自动回复的号码 | 老客户白名单：`isExcludedLocally`（只查本地：会话 ID 或 @c.us 号码，webhook 用，不等 WAHA）/ `isChatExcluded`（完整判定：@lid 会话在名单有手填号码时经 `resolveChatPhone` 去 WAHA `lids/{lid}` 换号码，进程内缓存，**换不到当作不在名单照常回复**；命中回填会话 ID）；`addExclusions`（手填文本 / 从会话导入，导入时 @lid 换号码并发 6、总共最多 20 秒）、`exclusionCandidates`（会话总览最多 1000 个）；路由 `/api/exclusions`（GET / POST）、`/api/exclusions/candidates`、`/api/exclusions/:uuid`（DELETE） |
-| 自动跟进 | `runFollowUpSweep`（互斥；顺路清 7 天前的机器人标记）→ 门禁 `followUpGate` → 会话总览 → 逐会话 `followUpDecision` → `sendFollowUp`（AI 失败回落模板；发送失败返回 aborted 中止本轮）；`/api/follow-up/run-now` 先做门禁预检把拦截原因返回给前端 |
+| 自动跟进 | `runFollowUpSweep`（互斥；顺路清 7 天前的机器人标记）→ 门禁 `followUpGate` → 会话总览 → 逐会话 `followUpDecision` → `sendFollowUp`（AI 失败回落模板；发送失败返回 aborted 中止本轮）；`/api/follow-up/run-now` 先做门禁预检把拦截原因返回给前端。**v1.4.0 发送节奏**：门禁按 `followUpWindowState`（每天 09:00 + 0～90 分钟开始，种子 = 本机暗号算的值）和 `followUpSweepBudget`（自然日上限 / 每小时上限 / 每轮 2 条）拦，原因多了 BEFORE_START / HOURLY_CAP_REACHED / BAD_TIMEZONE；这一轮第一条前随机等 0～5 分钟；发前 `followUpQuietCheck` 取判定那条之后的消息（`followUpStillQuiet`），有新的就跳过记 SKIPPED_NOT_QUIET；`followUpView` 带 `pacing` + `statusText` 给状态行。回滚 `WA_FOLLOWUP_PACING=off`（compose 传入） |
 | 路由 | 静态文件用 `import.meta.dirname`（容器内 /app、本机测试都对）；素材路由 `/api/assets/:uuid(/file)` |
 
 ## 数据表（data/waha-panel.sqlite）
@@ -55,7 +55,7 @@ docker-compose.yml    waha + panel；webhook 走容器内网 http://panel:3001/w
 | `assets` / `asset_sends` | 素材（上传存 BLOB / 外链存 URL；send_mode 仅外链有意义）；发送记录（同会话同素材 7 天防重发） |
 | `follow_up_rules` | 单行：enabled、steps JSON、daily_cap |
 | `follow_up_states` | 每会话跟进进度：stage / stopped（客户回复 → stage 清零） |
-| `follow_up_sends` | 每次跟进发送日志（24h 频控计数 + 面板「最近跟进」展示；error 先 `scrubIdentifiers` 抹长数字） |
+| `follow_up_sends` | 每次跟进发送日志（频控计数：今天 / 最近 60 分钟 / 滚动 24h，+ 面板「最近跟进」展示；error 先 `scrubIdentifiers` 抹长数字） |
 | `conversation_guard` | 防对话循环：秒回连击计数（quick_rounds / quick_counted_at）+ 静默截止（silenced_until） |
 | `reply_exclusions` | 不自动回复的号码（老客户白名单）：`phone` 纯数字 / `chat_id` 会话 ID（含 @lid），至少一个非空、各自唯一；`note` 备注；`source` manual / chats。**面板里唯一明文存号码的表**，只存用户亲手加进来的 |
 | `ai_calls` | 每次回复 AI 调用（含跟进生成、含失败尝试）；日预算按滚动 24h 计数，跟进扫描时清 7 天前的 |
@@ -84,7 +84,7 @@ docker-compose.yml    waha + panel；webhook 走容器内网 http://panel:3001/w
 | 机器人标记回看 / 保留 | 48h / 7 天 | server `botMessageMatcher` / sweep 清理 |
 | 素材上限 / 类型 / 防重发 | 15MB / pdf jpg jpeg png webp mp4 / 同会话同素材 7 天 | lib `asset*` |
 | 跟进步骤 | ≤5 步；间隔 4h–90 天；话术 ≤2000 字 | lib `followUp*` |
-| 跟进频控 | 24h 上限默认 10（≤100）；单轮 ≤5；09:00–22:00（Asia/Shanghai）；条间 90–240s | lib `followUp*` |
+| 跟进频控 | 每天上限默认 10（≤100），按面板时区自然日数；每天开始 09:00 + 0～90 分钟、22:00 停；每小时 max(2, ⌈每天上限 ÷ 6⌉)；单轮 ≤2；第一条前随机等 0～5 分钟；条间 90–240s；`WA_FOLLOWUP_PACING=off` 回到 24h 滚动 / 09:00 整 / 单轮 ≤5 / 不先等 | lib `followUpPacing` 等 |
 | 跟进扫描 | 启动后 2 分钟首扫，之后每 15 分钟；会话总览取 200 条 | server `followUpSweep*` |
 | 冷启动保护 | 过点 7 天不补发 | lib `followUpFireWindowHours` |
 | 防循环·会话频控 | 单会话滚动 1h ≤15 条、24h ≤30 条 | lib `conversationReply*Cap` |

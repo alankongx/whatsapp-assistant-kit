@@ -207,7 +207,8 @@
           <div><p class="label">主动触达</p><h2 id="follow-up-title">自动跟进</h2></div>
           <span class="db-state" id="follow-up-count">近 24 小时已发 0 条</span>
         </div>
-        <p class="memory-intro">客户不回话时，按下面的步骤依次发跟进消息。只跟进<strong>本助手自动回复过的会话</strong>——朋友家人的日常聊天不会被碰；客户最后发言的会话绝不跟进，对方一回复，序列自动清零重来。内置四道防封号频控：每 24 小时上限（可调，建议保守）、单轮扫描最多 5 条、只在北京时间 09:00–22:00 发送、两条之间随机间隔 90–240 秒并模拟打字。</p>
+        <p class="memory-intro">客户不回话时，按下面的步骤依次发跟进消息。只跟进<strong>本助手自动回复过的会话</strong>——朋友家人的日常聊天不会被碰；客户最后发言的会话绝不跟进，对方一回复，序列自动清零重来。</p>
+        <p class="service-note" id="follow-up-pacing-note"></p>
 
         <div class="toggle-row">
           <label for="follow-up-enabled" class="switch"><input id="follow-up-enabled" type="checkbox" role="switch" /><span class="track"></span><span class="switch-text">启用自动跟进</span></label>
@@ -217,7 +218,7 @@
         <div id="follow-up-steps" class="step-list"></div>
         <div class="step-actions">
           <button id="follow-up-add-step" class="button secondary" type="button">+ 添加步骤</button>
-          <label class="cap-field">每 24 小时上限<input id="follow-up-daily-cap" type="number" min="1" max="100" step="1" inputmode="numeric" />条</label>
+          <label class="cap-field"><span id="follow-up-cap-label">每天上限</span><input id="follow-up-daily-cap" type="number" min="1" max="100" step="1" inputmode="numeric" />条</label>
         </div>
 
         <div class="save-row">

@@ -21,13 +21,20 @@ import {
   extractWahaMessageId,
   followUpDailyCapDefault,
   followUpDecision,
-  followUpMaxPerSweep,
+  followUpFirstDelayMs,
+  followUpHourlyCap,
+  followUpMinuteLabel,
+  followUpPacingOn,
+  followUpPacingStatusText,
+  followUpSendCounts,
   followUpSpacingMs,
+  followUpStillQuiet,
+  followUpSweepBudget,
+  followUpWindowState,
   hasRepeatedInbound,
   isLidChatId,
   isPermanentAiError,
   isPrivateChatId,
-  isWithinFollowUpWindow,
   isWithinSchedule,
   loopSilenceMs,
   normalizeFollowUpDailyCap,
@@ -1096,10 +1103,24 @@ function getFollowUpRules() {
   return { enabled: Boolean(row?.enabled), steps, dailyCap: row?.daily_cap ?? followUpDailyCapDefault, updatedAt: row?.updated_at ?? null };
 }
 
-function sentFollowUpsLast24h() {
-  const since = new Date(Date.now() - 24 * 3_600_000).toISOString();
-  const row = database.prepare("SELECT COUNT(*) AS total FROM follow_up_sends WHERE status = 'sent' AND created_at >= ?").get(since);
-  return Number(row?.total ?? 0);
+/** 最近 24 小时每条成功发出的时间（毫秒）：今天几条 / 最近 60 分钟几条 / 滚动 24 小时几条都从这里数 */
+function recentFollowUpSentTimes(nowMs = Date.now()) {
+  const since = new Date(nowMs - 24 * 3_600_000).toISOString();
+  return database.prepare("SELECT created_at FROM follow_up_sends WHERE status = 'sent' AND created_at >= ?").all(since)
+    .map((row) => Date.parse(row.created_at)).filter(Number.isFinite);
+}
+
+/** 回滚开关：.env 里 WA_FOLLOWUP_PACING=off 回到旧节奏 */
+const followUpPacingFromEnv = () => followUpPacingOn(process.env.WA_FOLLOWUP_PACING);
+/** 每天开始时间的种子：本机暗号算出来的，每台机器不同（几台机器不会同一分钟开始） */
+const followUpStartSeed = () => anonymousHash('follow-up-start-minute').slice(0, 16);
+
+/** 现在的时段 + 今天 / 最近一小时 / 24 小时各发了几条 */
+function followUpPacingState(settings, nowMs = Date.now()) {
+  const pacing = followUpPacingFromEnv();
+  const window = followUpWindowState({ timeZone: settings.timezone, seed: followUpStartSeed(), pacing, now: new Date(nowMs) });
+  const counts = followUpSendCounts(recentFollowUpSentTimes(nowMs), { nowMs, dayStartMs: window.clock?.dayStartMs ?? null });
+  return { pacing, window, counts };
 }
 
 function followUpView() {
@@ -1112,7 +1133,19 @@ function followUpView() {
     error: row.error,
     createdAt: row.created_at,
   }));
-  return { ...rules, sentLast24h: sentFollowUpsLast24h(), recentSends };
+  const settings = getSettings();
+  const { pacing, window, counts } = followUpPacingState(settings);
+  // 状态行（v1.4.0）：新节奏开着时写「今天已发 N / M 条 · 今天 9:47 开始发…」；回滚开关关掉时界面照旧写「近 24 小时已发」
+  const pacingView = pacing
+    ? { sentToday: counts.today, startLabel: followUpMinuteLabel(window.startMinute), hourlyCap: followUpHourlyCap(rules.dailyCap), phase: window.phase, timeZone: settings.timezone }
+    : null;
+  return {
+    ...rules,
+    sentLast24h: counts.last24h,
+    pacing: pacingView,
+    statusText: pacingView ? followUpPacingStatusText(pacingView, rules.dailyCap, rules.enabled) : null,
+    recentSends,
+  };
 }
 
 function recordFollowUpSend(item, status, error) {
@@ -1124,12 +1157,35 @@ function recordFollowUpSend(item, status, error) {
 function followUpGate(rules, settings) {
   if (!rules.enabled) return { ok: false, reason: 'DISABLED' };
   if (!rules.steps.length) return { ok: false, reason: 'NO_STEPS' };
-  // 防封号频控 ①：只在面板时区 09:00–22:00 主动发消息
-  if (!isWithinFollowUpWindow(settings.timezone)) return { ok: false, reason: 'OUTSIDE_WINDOW' };
-  // 防封号频控 ②：滚动 24 小时上限，单轮再封顶
-  const remaining = Math.min(rules.dailyCap - sentFollowUpsLast24h(), followUpMaxPerSweep);
-  if (remaining <= 0) return { ok: false, reason: 'CAP_REACHED' };
-  return { ok: true, remaining };
+  const { pacing, window, counts } = followUpPacingState(settings);
+  // 防封号频控 ①：只在面板时区发——新节奏每天 09:00～10:30 之间随机一个时间开始、22:00 停（回滚开关关掉时 09:00 整）
+  if (window.phase === 'bad_tz') return { ok: false, reason: 'BAD_TIMEZONE' };
+  if (window.phase === 'before') return { ok: false, reason: 'BEFORE_START', startLabel: followUpMinuteLabel(window.startMinute) };
+  if (window.phase === 'after') return { ok: false, reason: 'OUTSIDE_WINDOW' };
+  // 防封号频控 ②：每天上限（当地自然日）+ 每小时上限 + 每轮最多 2 条（回滚开关关掉时：滚动 24 小时 + 每轮 5 条）
+  const remaining = followUpSweepBudget({ dailyCap: rules.dailyCap, pacing, counts });
+  if (remaining <= 0) {
+    const dailyLeft = rules.dailyCap - (pacing ? counts.today : counts.last24h);
+    return { ok: false, reason: dailyLeft <= 0 ? 'CAP_REACHED' : 'HOURLY_CAP_REACHED' };
+  }
+  return { ok: true, remaining, pacing };
+}
+
+/**
+ * 发之前再看一眼会话：取判定那条之后的消息，有新的（客户回了、你自己发了）就不发。
+ * 返回 quiet / not_quiet / check_failed；查不到也不发，下一轮再看
+ */
+async function followUpQuietCheck(sessionName, item) {
+  try {
+    const since = item.lastMessageAt + 1;
+    const response = await waha(`/api/${encodeURIComponent(sessionName)}/chats/${encodeURIComponent(item.chatId)}/messages?limit=5&downloadMedia=false&filter.timestamp.gte=${since}`, { timeoutMs: 20_000 });
+    if (!response.ok) return 'check_failed';
+    const messages = await response.json();
+    if (!Array.isArray(messages)) return 'check_failed';
+    return followUpStillQuiet(messages, item.lastMessageAt, item.lastMessageId) ? 'quiet' : 'not_quiet';
+  } catch {
+    return 'check_failed';
+  }
 }
 
 /** AI 生成跟进话术；失败返回 null，由调用方退回模板（模板也没有就跳过这条）。 */
@@ -1235,16 +1291,34 @@ async function runFollowUpSweep() {
         continue;
       }
       // 白名单（老客户）永远不跟进：哪怕加进名单之前机器人回过
-      if (decision.action === 'send' && !(await isChatExcluded(session.name, chat.id).catch(() => false))) due.push({ chatId: chat.id, hash, stepIndex: decision.stepIndex, step: decision.step });
+      if (decision.action === 'send' && !(await isChatExcluded(session.name, chat.id).catch(() => false))) {
+        due.push({
+          chatId: chat.id, hash, stepIndex: decision.stepIndex, step: decision.step,
+          lastMessageAt: toSeconds(chat.lastMessage?.timestamp),
+          lastMessageId: typeof chat.lastMessage?.id === 'string' ? chat.lastMessage.id : null,
+        });
+      }
     }
 
+    let waited = false;
     for (const [position, item] of due.entries()) {
       if (remaining <= 0) break;
+      // 防封号频控 ③：这一轮真有要发的，先随机等 0～5 分钟，不踩在 15 分钟的整刻度上（回滚开关关掉时不等）
+      if (gate.pacing && !waited) {
+        waited = true;
+        await wait(followUpFirstDelayMs());
+      }
+      // 判定之后到真发出去中间等了几分钟：发前再看一眼，客户回了或你自己发了就不发
+      const quiet = await followUpQuietCheck(session.name, item);
+      if (quiet !== 'quiet') {
+        recordProcessing('FOLLOW_UP', 'SKIPPED_NOT_QUIET', { detail: quiet });
+        continue;
+      }
       const sent = await sendFollowUp(session.name, settings, item);
       if (sent === 'aborted') return;
       if (sent === 'sent') remaining -= 1;
-      // 防封号频控 ③：同一轮里两条跟进之间等 90–240 秒
-      if (remaining > 0 && position < due.length - 1) await wait(followUpSpacingMs());
+      // 防封号频控 ④：同一轮里两条跟进之间等 90–240 秒（真发出去了才等）
+      if (sent === 'sent' && remaining > 0 && position < due.length - 1) await wait(followUpSpacingMs());
     }
   } finally {
     followUpRunning = false;
@@ -1481,7 +1555,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && url.pathname === '/api/follow-up/run-now') {
       if (followUpRunning) return json(res, 200, { started: false, reason: 'ALREADY_RUNNING' });
       const gate = followUpGate(getFollowUpRules(), getSettings());
-      if (!gate.ok) return json(res, 200, { started: false, reason: gate.reason });
+      if (!gate.ok) return json(res, 200, { started: false, reason: gate.reason, startLabel: gate.startLabel ?? null });
       const status = await sessionStatus().catch(() => null);
       if (!status?.current || status.current.status !== 'WORKING') return json(res, 200, { started: false, reason: 'SESSION_NOT_WORKING' });
       void runFollowUpSweep().catch(() => recordProcessing('FOLLOW_UP', 'INTERNAL_ERROR', { detail: 'SWEEP_FAILED' }));

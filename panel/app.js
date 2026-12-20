@@ -213,11 +213,17 @@ async function addUrlAsset() {
 }
 
 // ---- 自动跟进 ----
-let followUpData = { enabled: false, steps: [], dailyCap: 10, updatedAt: null, sentLast24h: 0, recentSends: [] };
+let followUpData = { enabled: false, steps: [], dailyCap: 10, updatedAt: null, sentLast24h: 0, pacing: null, statusText: null, recentSends: [] };
 function stepDays(afterHours) { return Math.round(afterHours / 2.4) / 10; }
 function parseStepDays(value) { return Math.max(4, Math.min(2160, Math.round((Number(value) || 0) * 24))); }
 function renderFollowUpMeta() {
-  $('follow-up-count').textContent = `近 24 小时已发 ${followUpData.sentLast24h} / ${followUpData.dailyCap} 条`;
+  // v1.4.0：新节奏的状态行由后台拼好（今天已发 N / M 条 · 今天 9:47 开始发…）；回滚开关 WA_FOLLOWUP_PACING=off 时照旧
+  $('follow-up-count').textContent = followUpData.statusText || `近 24 小时已发 ${followUpData.sentLast24h} / ${followUpData.dailyCap} 条`;
+  $('follow-up-cap-label').textContent = followUpData.pacing ? '每天上限' : '每 24 小时上限';
+  const pacing = followUpData.pacing;
+  $('follow-up-pacing-note').textContent = pacing
+    ? `防封号：每天最多 ${followUpData.dailyCap} 条，摊在一天里发——每天 9:00–10:30 之间随机一个时间开始、22:00 停（${pacing.timeZone === 'Asia/Shanghai' ? '北京时间' : pacing.timeZone}），每小时最多 ${pacing.hourlyCap} 条；两条之间随机隔 1.5–4 分钟并模拟打字；发之前再看一眼会话，对方刚回过就不发。`
+    : `防封号：每 24 小时最多 ${followUpData.dailyCap} 条、单轮扫描最多 5 条、只在 09:00–22:00 发送、两条之间随机间隔 90–240 秒并模拟打字。`;
   const sends = followUpData.recentSends || [];
   $('follow-up-recent').hidden = !sends.length;
   $('follow-up-recent-list').innerHTML = sends.map((send) => `<li><span>${escapeHtml(formatTime(send.createdAt))}</span><span>第 ${send.stepIndex + 1} 步 · ${send.source === 'ai' ? 'AI' : '固定话术'}</span><span class="${send.status === 'sent' ? '' : 'is-error'}">${send.status === 'sent' ? '已发出' : `失败${send.error ? `：${escapeHtml(send.error)}` : ''}`}</span></li>`).join('');
@@ -258,6 +264,8 @@ function renderFollowUp(data, { keepEditor = false } = {}) {
   if (keepEditor) {
     // 只更新计数与最近发送；enabled / steps / dailyCap 是正在编辑的状态，不能被后台刷新覆盖
     followUpData.sentLast24h = data.sentLast24h;
+    followUpData.pacing = data.pacing;
+    followUpData.statusText = data.statusText;
     followUpData.recentSends = data.recentSends;
     renderFollowUpMeta();
     return;
@@ -288,8 +296,11 @@ const runNowReasons = {
   ALREADY_RUNNING: '上一轮扫描还没结束，请稍候。',
   DISABLED: '自动跟进未开启：先打开开关并保存。',
   NO_STEPS: '还没有可用的跟进步骤：先添加并保存。',
-  OUTSIDE_WINDOW: '当前不在 09:00–22:00（北京时间）发送时段，本轮不会发消息。',
-  CAP_REACHED: '近 24 小时已到发送上限，先歇一歇。',
+  OUTSIDE_WINDOW: '现在不在发送时段（22:00 以后），本轮不会发消息，明天 9 点以后继续。',
+  BEFORE_START: '今天还没到开始发的时间，本轮不会发消息。',
+  BAD_TIMEZONE: '时区设置不对，不会发送：先在上方把时区改对并保存。',
+  CAP_REACHED: '今天的条数发完了，明天继续。',
+  HOURLY_CAP_REACHED: '这一小时已经发到上限，稍后自动接着发。',
   SESSION_NOT_WORKING: 'WhatsApp 会话未连接，先在上方连上再试。',
 };
 async function runFollowUpNow() {
@@ -300,7 +311,10 @@ async function runFollowUpNow() {
       setStatus('follow-up-status', '已开始扫描，结果稍后出现在「最近跟进」。');
       setTimeout(() => loadFollowUp({ keepEditor: true }), 8_000);
     } else {
-      setStatus('follow-up-status', runNowReasons[result.reason] || `本轮未执行（${result.reason}）。`, result.reason !== 'OUTSIDE_WINDOW');
+      const reasonText = result.reason === 'BEFORE_START' && result.startLabel ? `今天 ${result.startLabel} 开始发，现在还没到，本轮不会发消息。` : runNowReasons[result.reason];
+      // 时段、条数用完属于正常情况，不标红
+      const normal = ['OUTSIDE_WINDOW', 'BEFORE_START', 'CAP_REACHED', 'HOURLY_CAP_REACHED'].includes(result.reason);
+      setStatus('follow-up-status', reasonText || `本轮未执行（${result.reason}）。`, !normal);
     }
   } catch (e) { setStatus('follow-up-status', e.message, true); }
   finally { $('follow-up-run-now').disabled = false; }

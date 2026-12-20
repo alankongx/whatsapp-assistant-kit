@@ -185,10 +185,10 @@ export const followUpMaxSteps = 5;
 /** 步骤间隔下限 4 小时：更短的「跟进」在 WhatsApp 上就是骚扰，也是封号风险。 */
 export const followUpMinAfterHours = 4;
 export const followUpMaxAfterHours = 24 * 90;
-/** 滚动 24 小时的发送上限。主动触达是非官方通道最招风控的行为，默认给得很保守。 */
+/** 每天的发送上限（v1.4 起按面板时区的自然日数；回滚开关 WA_FOLLOWUP_PACING=off 时按滚动 24 小时）。主动触达是非官方通道最招风控的行为，默认给得很保守。 */
 export const followUpDailyCapDefault = 10;
 export const followUpDailyCapMax = 100;
-/** 单轮扫描最多发几条：把配额摊到全天，避免服务重启后积压齐发。 */
+/** 单轮扫描最多发几条（回滚开关关掉新节奏时用的旧值；新节奏见 followUpPacing.maxPerSweep）。 */
 export const followUpMaxPerSweep = 5;
 /** 到点后的有效发送窗口：过点 7 天还没发出去（比如刚开启跟进的老会话）就不再补发。 */
 export const followUpFireWindowHours = 24 * 7;
@@ -223,7 +223,7 @@ export function normalizeFollowUpSteps(value, assetIds = new Set()) {
 export function normalizeFollowUpDailyCap(value) {
   const cap = Number(value);
   if (!Number.isInteger(cap) || cap < 1 || cap > followUpDailyCapMax) {
-    throw new Error(`每 24 小时上限要在 1 到 ${followUpDailyCapMax} 之间。`);
+    throw new Error(`每天上限要在 1 到 ${followUpDailyCapMax} 之间。`);
   }
   return cap;
 }
@@ -262,6 +262,135 @@ export function isWithinFollowUpWindow(timeZone, now = new Date()) {
 /** 同一轮扫描内两条跟进之间的间隔：90–240 秒随机，避免机器一样的整齐节奏。 */
 export function followUpSpacingMs(random = Math.random) {
   return 90_000 + Math.floor(random() * 150_000);
+}
+
+// ---- 发送节奏打散（v1.4.0，同步 lead-dashboard docs/WA_FOLLOWUP_PACING_PLAN.md 第 1 期）----
+// 原来每天 09:00 整一到点就连发、每轮 5 条，几天下来发送时刻都一样；现在每天开始时间随机、每小时有上限、每轮最多 2 条、
+// 第一条前随机等一会儿、发之前再看一眼会话。回滚：.env 里 WA_FOLLOWUP_PACING=off。
+
+export const followUpPacing = {
+  /** 每天开始时间 = 09:00 + 0～90 分钟（按本机暗号 + 当地日期算，当天固定） */
+  startJitterMinutes: 90,
+  /** 每小时上限 = 每天上限 ÷ 6（向上取整），最少 2 条 */
+  hourlyDivisor: 6,
+  hourlyMin: 2,
+  /** 单轮扫描最多发几条 */
+  maxPerSweep: 2,
+  /** 每轮第一条发出前先随机等 0～5 分钟，不踩在 15 分钟的整刻度上 */
+  firstDelayMaxMs: 5 * 60_000,
+};
+
+/** 回滚开关 WA_FOLLOWUP_PACING=off：回到 09:00 整、滚动 24 小时、不限每小时、每轮 5 条、不先等。不填或别的值 = 新节奏 */
+export function followUpPacingOn(raw) {
+  return String(raw ?? '').trim().toLowerCase() !== 'off';
+}
+
+/** 面板时区的当地时钟 { date: YYYY-MM-DD, minute: 当天第几分钟, dayStartMs: 当地今天 0 点的时刻 }；时区无效返回 null */
+export function followUpLocalClock(timeZone, now = new Date()) {
+  let parts;
+  try {
+    parts = new Intl.DateTimeFormat('en-US', {
+      timeZone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+    }).formatToParts(now);
+  } catch {
+    return null;
+  }
+  const part = (type) => parts.find((item) => item.type === type)?.value ?? '';
+  const [hour, minute, second] = [Number(part('hour')), Number(part('minute')), Number(part('second'))];
+  if (![hour, minute, second].every(Number.isFinite)) return null;
+  const date = `${part('year')}-${part('month')}-${part('day')}`;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return null;
+  const elapsedMs = ((hour * 60 + minute) * 60 + second) * 1000 + now.getUTCMilliseconds();
+  return { date, minute: hour * 60 + minute, dayStartMs: now.getTime() - elapsedMs };
+}
+
+/** FNV-1a 32 位：稳定散列（不用于安全） */
+function fnv1a(text) {
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < text.length; index += 1) {
+    hash ^= text.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash >>> 0;
+}
+
+/** 这一天从第几分钟开始发：09:00 + 0～90 分钟。seed 每台机器不同（server 传本机暗号算出来的值），同一天怎么算都一样，换一天就变 */
+export function followUpDayStartMinute(seed, localDate) {
+  return followUpSendHourStart * 60 + (fnv1a(`${seed}|${localDate}`) % (followUpPacing.startJitterMinutes + 1));
+}
+
+/** 「当天第几分钟」→ "9:47" */
+export function followUpMinuteLabel(minute) {
+  return `${Math.floor(minute / 60)}:${String(minute % 60).padStart(2, '0')}`;
+}
+
+/** 现在处在今天的哪个时段：before / open / after / bad_tz。pacing 关着时开始时间固定 09:00（旧行为） */
+export function followUpWindowState({ timeZone, seed, pacing, now }) {
+  const clock = followUpLocalClock(timeZone, now);
+  if (!clock) return { phase: 'bad_tz', clock: null, startMinute: followUpSendHourStart * 60 };
+  const startMinute = pacing ? followUpDayStartMinute(seed, clock.date) : followUpSendHourStart * 60;
+  const phase = clock.minute < startMinute ? 'before' : clock.minute >= followUpSendHourEnd * 60 ? 'after' : 'open';
+  return { phase, clock, startMinute };
+}
+
+/** 每小时上限 = max(2, ⌈每天上限 ÷ 6⌉) */
+export function followUpHourlyCap(dailyCap) {
+  return Math.max(followUpPacing.hourlyMin, Math.ceil(Math.max(0, dailyCap) / followUpPacing.hourlyDivisor));
+}
+
+/** 最近 24 小时发出的时间（毫秒）→ 今天（当地 0 点以来）几条、最近 60 分钟几条、滚动 24 小时几条 */
+export function followUpSendCounts(sentAtMs, { nowMs, dayStartMs }) {
+  const hourAgo = nowMs - 3_600_000;
+  const dayAgo = nowMs - 24 * 3_600_000;
+  let today = 0;
+  let lastHour = 0;
+  let last24h = 0;
+  for (const at of sentAtMs) {
+    if (at > nowMs) continue;
+    if (at >= dayAgo) last24h += 1;
+    if (dayStartMs !== null && dayStartMs !== undefined && at >= dayStartMs) today += 1;
+    if (at >= hourAgo) lastHour += 1;
+  }
+  return { today, lastHour, last24h };
+}
+
+/** 这一轮最多还能发几条。pacing 开：min(每天剩余（按今天数）, 每小时剩余, 2)；关：min(滚动 24 小时剩余, 5) */
+export function followUpSweepBudget({ dailyCap, pacing, counts }) {
+  const budget = pacing
+    ? Math.min(dailyCap - counts.today, followUpHourlyCap(dailyCap) - counts.lastHour, followUpPacing.maxPerSweep)
+    : Math.min(dailyCap - counts.last24h, followUpMaxPerSweep);
+  return Math.max(0, budget);
+}
+
+/**
+ * 发之前再看一眼：取「判定时那条最后消息之后」的消息，有任何一条（客户回了、或你自己发了）就不发。
+ * 判定那条本身（同一个消息 id）不算新消息；毫秒时间戳换成秒；拿不到时间的消息按「有新消息」算，宁可少发
+ */
+export function followUpStillQuiet(messages, lastMessageAt, lastMessageId = null) {
+  return messages.every((message) => {
+    if (lastMessageId && message?.id === lastMessageId) return true;
+    const raw = Number(message?.timestamp);
+    if (!Number.isFinite(raw) || raw <= 0) return false;
+    const seconds = raw > 1e12 ? Math.floor(raw / 1000) : Math.floor(raw);
+    return seconds <= lastMessageAt;
+  });
+}
+
+/** 每轮第一条发出前随机等 0～5 分钟 */
+export function followUpFirstDelayMs(random = Math.random) {
+  return Math.floor(random() * followUpPacing.firstDelayMaxMs);
+}
+
+/** 状态行：「今天已发 3 / 10 条 · 今天 9:47 开始发，每小时最多 2 条」。pacing = { sentToday, startLabel, hourlyCap, phase, timeZone } */
+export function followUpPacingStatusText(pacing, dailyCap, enabled) {
+  const sent = `今天已发 ${pacing.sentToday} / ${dailyCap} 条`;
+  if (!enabled) return `${sent} · 自动跟进没开`;
+  const zone = pacing.timeZone && pacing.timeZone !== 'Asia/Shanghai' ? `（${pacing.timeZone}）` : '';
+  if (pacing.phase === 'bad_tz') return `${sent} · 时区设置不对，不会发送`;
+  if (pacing.phase === 'after') return `${sent} · 现在不在发送时段，明天 ${followUpSendHourStart} 点${zone}以后继续`;
+  if (pacing.sentToday >= dailyCap) return `${sent} · 今天的条数发完了，明天继续`;
+  if (pacing.phase === 'before') return `${sent} · 今天 ${pacing.startLabel}${zone ? zone : ' '}开始发`;
+  return `${sent} · 今天 ${pacing.startLabel}${zone ? zone : ' '}开始发，每小时最多 ${pacing.hourlyCap} 条`;
 }
 
 // ---- 防对话循环（对面也是机器人时不能无限对聊烧 token）----
