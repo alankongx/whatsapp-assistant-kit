@@ -279,10 +279,20 @@ function renderFollowUp(data, { keepEditor = false } = {}) {
   setStatus('follow-up-status', followUpData.updatedAt ? `最近保存：${formatTime(followUpData.updatedAt)}` : '跟进设置尚未保存');
   renderFollowUpMeta();
 }
+// 跟进设置读回来之前「保存」是灰的（index.html 里默认 disabled）：没读回来就保存，会拿空设置盖掉已存的
+let followUpLoaded = false;
 async function loadFollowUp(options = {}) {
-  try { renderFollowUp(await request('/api/follow-up'), options); } catch (e) { setStatus('follow-up-status', e.message, true); }
+  try {
+    renderFollowUp(await request('/api/follow-up'), options);
+    followUpLoaded = true;
+    $('follow-up-save').disabled = false;
+  } catch (e) {
+    if (!followUpLoaded) $('follow-up-count').textContent = '没读出来';
+    setStatus('follow-up-status', followUpLoaded ? e.message : `跟进设置没读出来：${e.message}（刷新页面再试）`, true);
+  }
 }
 async function saveFollowUp() {
+  if (!followUpLoaded) return;
   $('follow-up-save').disabled = true;
   setStatus('follow-up-status', '正在保存…');
   try {
@@ -485,7 +495,7 @@ $('follow-up-add-step').onclick = () => {
 $('follow-up-save').onclick = saveFollowUp;
 $('follow-up-run-now').onclick = runFollowUpNow;
 
-load(); loadSettings(); loadExclusions(); loadAssets().then(() => loadFollowUp());
+load(); loadSettings(); loadExclusions(); loadAssets().finally(() => loadFollowUp());
 setInterval(load, 8000);
 // 只刷新计数与最近发送，不动正在编辑的步骤
 setInterval(() => loadFollowUp({ keepEditor: true }), 60_000);
